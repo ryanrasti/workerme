@@ -1,0 +1,70 @@
+# Publishes the Docker image of seal, for x86-64 and arm64, to GitHub's registry, as
+# ghcr.io/<owner>/workerme/seal. The tag v1.2.3 publishes 1.2.3 and latest. A run by hand publishes only a tag
+# named after the commit.
+# GitHub keeps a new image private until you make it public, once, in its package settings.
+name: image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Building seal runs its unit tests.
+      - run: nix build --no-link --print-build-logs .#checks.x86_64-linux.{seal,s3-suite,s3-tamper,s3-answers}
+      - run: |
+          mkdir images
+          cp "$(nix build --no-link --print-out-paths .#seal-image)" images/amd64.tar.gz
+          cp "$(nix build --no-link --print-out-paths .#seal-image-arm64)" images/arm64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images
+          path: images
+
+  # Each image on a machine of its architecture. What is published is these same files.
+  check:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: images
+      - run: bash nix/check-image.sh images/${{ matrix.arch }}.tar.gz
+
+  publish:
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: images
+      - run: nix shell --inputs-from . nixpkgs#regctl --command bash nix/publish-images.sh images
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

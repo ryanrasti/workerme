@@ -1,0 +1,95 @@
+# Every program that listens uses the machine's own network, so its firewall applies to them. One whose
+# address isn't there yet stops, and Docker starts it again.
+name: workerme
+
+services:
+  seal:
+    image: ghcr.io/ryanrasti/workerme/seal
+    network_mode: host
+    environment:
+      AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL}
+      AWS_REGION: ${AWS_REGION}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      SEAL_KEY_0: ${SEAL_KEY_0}
+      SEAL_LISTEN: 127.0.0.1:9000
+    restart: unless-stopped
+
+  # It stops when the machine's clock is 2 seconds off, so keep that set by NTP.
+  workerd:
+    image: cloudflare/workerd:1.20261227.1
+    network_mode: host
+    depends_on: [seal]
+    # app/ is a wrangler project with "no_bundle": true. One in TypeScript or with npm packages needs
+    # bundling first: with "main": "dist/index.js", and src/index.ts as the source, run this in it:
+    #   npx wrangler deploy src/index.ts --dry-run --bundle --outdir dist
+    # For a folder with a config.capnp instead, whose disk is `do-storage`, set SERVE to:
+    #   config.capnp --directory-path=do-storage=/data
+    entrypoint: /usr/local/bin/workerd
+    command: >
+      serve ${SERVE:-. --data-dir=/data} --experimental --socket-addr=http=127.0.0.1:8080
+      --cluster-addr=${PRIVATE_IP:?deploy.sh adds it to .env}:7000
+    env_file: .env
+    environment:
+      # seal, which encrypts. workerd reads the first of these two. Without them it uses the store itself,
+      # as .env has it, and nothing is encrypted.
+      AWS_ENDPOINT_URL_S3: http://127.0.0.1:9000
+      AWS_ENDPOINT_URL: http://127.0.0.1:9000
+      # These aren't for workerd.
+      SEAL_KEY_0: ""
+      CLOUDFLARE_DNS_API_TOKEN: ""
+    working_dir: /app
+    volumes: ["./app:/app:ro", "data:/data"]
+    stop_grace_period: 30s # It hands its Durable Objects to the other machines.
+    restart: unless-stopped
+
+  # HTTPS for your domain. Give it an A record, "DNS only", with each machine's Tailscale address. Its name
+  # becomes public, in the logs of certificates. The certificate takes no connections from outside: Caddy
+  # proves through Cloudflare's DNS that the domain is yours, for which it needs a plugin.
+  caddy:
+    build:
+      dockerfile_inline: |
+        FROM caddy:2.11.9-builder AS builder
+        RUN xcaddy build --with github.com/caddy-dns/cloudflare@v0.2.4
+        FROM caddy:2.11.9
+        COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+    network_mode: host
+    environment: # Compose recreates Caddy when one of these changes, but not when the Caddyfile does.
+      DOMAIN: ${DOMAIN:?}
+      HTTPS_IP: ${HTTPS_IP:-${PRIVATE_IP}}
+      CLOUDFLARE_DNS_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
+    configs: [{ source: Caddyfile, target: /etc/caddy/Caddyfile }]
+    volumes: ["caddy:/data"]
+    restart: unless-stopped
+
+  # Only when public: keeps the domain pointed at this machine's public address.
+  cloudflare-ddns:
+    image: favonia/cloudflare-ddns:1
+    profiles: [public]
+    environment:
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
+      DOMAINS: ${DOMAIN}
+      PROXIED: "false" # Or Cloudflare would decrypt the traffic.
+      IP6_PROVIDER: none
+    restart: unless-stopped
+
+configs:
+  Caddyfile:
+    content: |
+      {
+        admin off
+        auto_https disable_redirects # Only port 443.
+      }
+      {$$DOMAIN} {
+        bind {$$HTTPS_IP}
+        tls {
+          dns cloudflare {env.CLOUDFLARE_DNS_API_TOKEN}
+        }
+        reverse_proxy 127.0.0.1:8080 {
+          lb_try_duration 15s # Requests wait while workerd restarts.
+        }
+      }
+
+volumes:
+  data:
+  caddy:
