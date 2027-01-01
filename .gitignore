@@ -1,2 +1,4 @@
 /target
+/examples/compose/.env
 /examples/.env
+/examples/compose/app/

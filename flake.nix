@@ -13,6 +13,7 @@
     }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      arm = pkgs.pkgsCross.aarch64-multiplatform;
       packages = self.packages.x86_64-linux;
       s3Test =
         name:
@@ -28,6 +29,10 @@
     {
       packages.x86_64-linux = {
         seal = pkgs.callPackage ./nix/seal/package.nix { };
+        seal-image = pkgs.callPackage ./nix/seal/image.nix { inherit (packages) seal; };
+        seal-image-arm64 = arm.callPackage ./nix/seal/image.nix {
+          seal = arm.callPackage ./nix/seal/package.nix { };
+        };
         workerd = pkgs.callPackage ./nix/workerd/package.nix { };
         cloudflare-os-release = pkgs.callPackage ./examples/cloudflare-os/release.nix {
           src = cloudflare-os;
@@ -37,6 +42,7 @@
           runtimeInputs = with pkgs; [
             curl
             jq
+            nix-prefetch-docker
             nix-prefetch-git
           ];
           text = builtins.readFile ./nix/workerd/update.sh;
@@ -59,7 +65,7 @@
       };
 
       # `nix flake check` runs S3's own test suite and workerd's cluster tests through seal, Cloudflare OS
-      # with a browser, and the NixOS example in virtual machines.
+      # with a browser, and both examples in virtual machines.
       checks.x86_64-linux = {
         inherit (packages) seal workerd;
         s3-suite = s3Test "suite";
@@ -84,6 +90,9 @@
         example-cloudflare-os = pkgs.callPackage ./examples/cloudflare-os/test.nix {
           app = self.lib.cloudflareOs { url = "http://os.localhost"; };
           inherit (packages) cloudflare-os-release seal workerd;
+        };
+        example-compose = pkgs.callPackage ./nix/example-tests/compose.nix {
+          inherit (packages) seal-image;
         };
         example-nixos = pkgs.callPackage ./nix/example-tests/nixos.nix {
           inherit (self) nixosModules;
