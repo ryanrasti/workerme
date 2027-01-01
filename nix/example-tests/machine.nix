@@ -1,4 +1,4 @@
-# What the machines of both examples have: Tailscale, SSH, and the store as their internet.
+# What the machines have: Tailscale, SSH, and the store as their internet.
 { nodes, pkgs, ... }:
 
 let
@@ -18,6 +18,5 @@ in
   users.users.root = authorized;
   users.users.alice = authorized // {
     isNormalUser = true;
-    uid = 1001; # Not that of workerd's image.
   };
 }

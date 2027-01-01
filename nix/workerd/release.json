@@ -1,9 +1,5 @@
 {
   "version": "1.20261227.1",
   "hash": "sha256:6b76bad682c1b0be5609b00d54f7b79af3a5e5c4890642e5c2625d48c46c89d3",
-  "image": {
-    "imageDigest": "sha256:cf06fdbf01aeba14958a3488f4922da7af67fb68237584a8539de7703199b933",
-    "hash": "sha256-2kLpvIuZQevcZvtadpIWBSzewXNow502+ugTApg61o4="
-  },
   "testsHash": "sha256-A6zmiAaWIjCG4Eq7eF+441P2HS0h/Q9nZtXnmNm9PnY="
 }
