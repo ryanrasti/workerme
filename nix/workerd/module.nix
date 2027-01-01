@@ -139,10 +139,10 @@ in
         EnvironmentFile = cfg.environmentFile;
         # The file can be the same as that of others.
         UnsetEnvironment = [
-          "SEAL_KEY_0"
           "CLOUDFLARE_DNS_API_TOKEN"
           "CLOUDFLARE_API_TOKEN"
-        ];
+        ]
+        ++ map (id: "SEAL_KEY_${toString id}") (lib.range 0 255); # All that seal can have.
         StateDirectory = "workerd";
         # Out of file descriptors, workerd hangs, and anyone who reaches the cluster port can open connections.
         LimitNOFILE = 524288;

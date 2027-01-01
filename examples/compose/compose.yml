@@ -11,7 +11,7 @@ services:
       AWS_REGION: ${AWS_REGION}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      SEAL_KEY_0: ${SEAL_KEY_0}
+      SEAL_KEY_0: ${SEAL_KEY_0} # Add a later SEAL_KEY_1 here, and below as empty.
       SEAL_LISTEN: 127.0.0.1:9000
     restart: unless-stopped
 

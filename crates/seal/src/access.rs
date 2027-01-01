@@ -44,20 +44,27 @@ fn conditions(operation: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whether XML 1.0 can carry it: <https://www.w3.org/TR/xml/#charsets>.
+fn is_xml(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..)
+}
+
 #[async_trait::async_trait]
 impl S3Access for Known {
     async fn check(&self, context: &mut S3AccessContext<'_>) -> S3Result<()> {
+        // `s3s` has refused wrong signatures, by the `set_auth` in `service`, but it lets requests without
+        // any through.
         if context.credentials().is_none() {
             return Err(s3_error!(AccessDenied, "the request isn't signed"));
         }
         let operation = context.s3_op().name();
         let known =
             parameters(operation).ok_or_else(|| s3_error!(NotImplemented, "{operation}"))?;
-        for pair in context.uri().query().unwrap_or("").split('&').filter(|pair| !pair.is_empty()) {
-            let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+        let query = context.uri().query().unwrap_or_default();
+        for (name, _) in form_urlencoded::parse(query.as_bytes()) {
             // SDKs name the operation in `x-id`. It has no effect, as `service` turns off
             // `operation_id_routing`.
-            if name != "x-id" && !known.contains(&name) {
+            if name != "x-id" && !known.contains(&&*name) {
                 return Err(s3_error!(NotImplemented, "the query parameter {name}"));
             }
         }
@@ -69,11 +76,9 @@ impl S3Access for Known {
         }
         if let S3Path::Object { key, .. } = context.s3_path()
             && matches!(operation, "PutObject" | "CreateMultipartUpload")
-            && key.contains(|c| {
-                c < ' ' && !"\t\n\r".contains(c) || matches!(c, '\u{FFFE}' | '\u{FFFF}')
-            })
+            && !key.chars().all(is_xml)
         {
-            // Every list that has the object would fail.
+            // Stores may take it, but then no list that has the object can be read.
             let why = "the object's name has a character that XML can't carry";
             return Err(s3_error!(InvalidArgument, "{why}"));
         }

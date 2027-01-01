@@ -42,6 +42,7 @@ SETTINGS = {
     "AWS_ACCESS_KEY_ID": "id",
     "AWS_SECRET_ACCESS_KEY": "secret",
     "SEAL_KEY_0": "07" * 32,
+    "SEAL_KEY_1": "09" * 32,
     "WORKERD_CLUSTER_KEY": "08" * 32,
     "CLOUDFLARE_DNS_API_TOKEN": TOKEN,
     # Not in the example.
@@ -136,7 +137,7 @@ with subtest("nobody else reaches anything"):
 with subtest("workerd can't read seal's secrets, nor Cloudflare's token"):
     assert "SEAL_KEY_0=" + "07" * 32 in environment(public, "seal")
     ours = environment(public, "workerd")
-    assert "07" * 32 not in ours and TOKEN not in ours, ours
+    assert "SEAL_KEY_" not in ours and TOKEN not in ours, ours
     seal = public.succeed("pgrep -xo seal").strip()
     user = public.succeed("stat -c %u /proc/$(pgrep -xo workerd)").strip()
     for file in (f"/proc/{seal}/environ", "/etc/workerme.env", "/run/cloudflare.env"):
