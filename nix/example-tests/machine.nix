@@ -7,12 +7,12 @@ let
   authorized.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
 in
 {
+  imports = [ ./vm.nix ];
   services.tailscale.enable = true;
   # The private address appears late after a boot.
   systemd.services.tailscaled.serviceConfig.ExecStartPre = "${pkgs.coreutils}/bin/sleep 40";
   security.pki.certificateFiles = [ "${certificate}/cert.pem" ];
   networking.nameservers = [ nodes.store.networking.primaryIPAddress ];
-  networking.resolvconf.extraConfig = "name_server_blacklist='10.0.2.3 fec0::3'"; # QEMU's, without internet.
 
   services.openssh.enable = true;
   users.users.root = authorized;
