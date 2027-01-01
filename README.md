@@ -1,12 +1,14 @@
 # workerme
 
-Self-hosting [workerd](https://github.com/cloudflare/workerd), Cloudflare's Workers runtime, on several
-machines that serve as one. They share nothing but an S3 bucket, where workerd keeps its state. This
-repository adds:
+Self-hosting tools and examples for [workerd](https://github.com/cloudflare/workerd), Cloudflare's Workers
+runtime, which clusters several nodes with only an S3-compatible bucket for state and coordination.
+
+This repository adds:
 
 - [`seal`](crates/seal/README.md): an S3 proxy between workerd and the bucket. It encrypts object
   contents, so the bucket sees only names, metadata, sizes and timing.
-- [`examples/`](examples): a complete setup, for Docker Compose and for NixOS.
+- [`examples/`](examples): complete examples for hosting clustered workerd with encrypted data and domain/DNS
+  setup.
 
 ## Setup
 
@@ -26,7 +28,8 @@ Fill in a copy of [`.env.example`](examples/.env.example), the same for every ma
 
 Only your Tailscale network can reach the app, unless you turn on the example's option to make it public.
 
-**Keep a copy of the seal key.** Without it, nobody can read what is in the bucket, including you.
+**Keep a copy of the seal key.** It is the only way to read data in the bucket. So, if you lose it, you will
+lose your data.
 
 ## Deploying
 
