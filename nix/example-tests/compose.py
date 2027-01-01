@@ -1,3 +1,5 @@
+import os
+
 SETTINGS = {
     "DOMAIN": "example.com",
     "CLOUDFLARE_DNS_API_TOKEN": "cloudflare-token-0123456789abcdef0123456",
@@ -16,7 +18,7 @@ def alice(machine, command):
 
 def configure(machine, *more, **settings):
     """Fills in .env, and adds the lines `more` to it."""
-    machine.wait_for_unit("example.service")
+    machine.succeed("systemctl start example")  # Or waits for it.
     alice(machine, "cp .env.example .env")
     for name, value in (SETTINGS | settings).items():
         alice(machine, f"grep -q ^{name}= .env && sed -i \"s|^{name}=.*|{name}={value}|\" .env")
@@ -57,141 +59,187 @@ def listening(machine):
     return sorted({line.split()[3] for line in lines if re.search(r'"(seal|workerd|caddy|docker-proxy)"', line)})
 
 
-start_all()
-wait_for_internet(one, two)
+def start(*machines):
+    for machine in (store, *machines):
+        machine.start()
+    wait_for_internet(*machines)
 
-with subtest("without a private address, nothing starts"):
-    edit("")
-    configure(one)
-    error = one.fail("cd /home/alice/workerme && docker compose up -d 2>&1")
-    assert "deploy.sh adds it to .env" in error, error
-    one.wait_until_succeeds("ip link show tailscale0")
-    assert "tailscale0 has no IPv4 address" in deploy(one, fails=True)
-    configure(one, "PRIVATE_INTERFACE=missing")
-    assert "missing has no IPv4 address" in deploy(one, fails=True)
-    assert one.succeed("docker ps -aq") == ""
 
-join_tailnet(one, two)
-# As a user may have set it, to use Docker Compose without deploy.sh.
-PRIVATE_IP = "PRIVATE_IP=100.64.0.1"
+def start_app(*machines):
+    """The example on each machine of a tailnet, by hand, with an app that answers."""
+    start(*machines)
+    join_tailnet(*machines)
+    for number, machine in enumerate(machines, 1):
+        configure(machine, f"PRIVATE_IP=100.64.0.{number}")
+        alice(machine, f"cp -r --no-preserve=mode {EXAMPLES}/hello app")
+    for machine in machines:
+        alice(machine, "docker compose up -d")
+    for machine in machines:
+        visits(machine, LOCAL)
 
-with subtest("without the store's address, seal says so"):
-    configure(one, PRIVATE_IP, AWS_ENDPOINT_URL="")
-    one.fail("cd /home/alice/workerme && docker compose run --rm seal > /tmp/seal 2>&1 < /dev/null")
-    assert "AWS_ENDPOINT_URL" in one.succeed("cat /tmp/seal")
 
-with subtest("one machine"):
-    configure(one, PRIVATE_IP)
-    point_domain("100.64.0.1")
+def first():
+    start(one, two)
+    with subtest("without a private address, nothing starts"):
+        edit("")
+        configure(one)
+        error = one.fail("cd /home/alice/workerme && docker compose up -d 2>&1")
+        assert "deploy.sh adds it to .env" in error, error
+        one.succeed("systemctl start tailscaled")
+        wait(one, "ip link show tailscale0")
+        assert "tailscale0 has no IPv4 address" in deploy(one, fails=True)
+        configure(one, "PRIVATE_INTERFACE=missing")
+        assert "missing has no IPv4 address" in deploy(one, fails=True)
+        assert one.succeed("docker ps -aq") == ""
+
+    join_tailnet(one, two)
+    # As a user may have set it, to use Docker Compose without deploy.sh.
+    private_ip = "PRIVATE_IP=100.64.0.1"
+
+    with subtest("without the store's address, seal says so"):
+        configure(one, private_ip, AWS_ENDPOINT_URL="")
+        one.fail("cd /home/alice/workerme && docker compose run --rm seal > /tmp/seal 2>&1 < /dev/null")
+        assert "AWS_ENDPOINT_URL" in one.succeed("cat /tmp/seal")
+
+    with subtest("one machine"):
+        configure(one, private_ip)
+        point_domain("100.64.0.1")
+        alice(one, f"cp -r --no-preserve=mode {EXAMPLES}/hello app && docker compose up -d")
+        assert visits(one, LOCAL) == 1
+        assert running(one) == SERVICES
+        assert visits(two, https()) == 2
+        check_store()
+
+    with subtest("only the tailnet reaches the app, and only this machine seal"):
+        expected = ["100.64.0.1:443", "100.64.0.1:7000", "127.0.0.1:8080", "127.0.0.1:9000"]
+        assert listening(one) == expected, listening(one)
+        two.succeed("curl -sS -m 3 http://100.64.0.1:7000/ready")
+        for port in (8080, 9000):
+            two.fail(f"curl -sS -m 3 http://100.64.0.1:{port}")
+        # A neighbour that knows the private address. Without a firewall, Linux lets it in.
+        store.succeed(f"ip route add 100.64.0.1 via {lan_address(one)}")
+        lan, neighbour = reached(store, [lan_address(one), "100.64.0.1"], 80, 443, 2019, 7000, 8080, 9000)
+        assert lan == []
+        print("NEIGHBOUR reached", neighbour)
+        assert not {2019, 8080, 9000} & set(neighbour)
+
+
+def second():
+    start(one, two)
+    join_tailnet(one, two)
+    configure(one, "PRIVATE_IP=100.64.0.1")
     alice(one, f"cp -r --no-preserve=mode {EXAMPLES}/hello app && docker compose up -d")
     assert visits(one, LOCAL) == 1
-    assert running(one) == SERVICES
-    assert visits(two, https()) == 2
-    check_store()
+    with subtest("an update, with a new second machine, each with its own certificate"):
+        edit("s/Hello!/Hello again!/")
+        configure(two)
+        deploy(one, two)
+        assert running(two) == SERVICES
+        count = visits(one, LOCAL, "Hello again!")
+        assert count == 4, count  # The script made a visit on each.
+        count = visits(one, at("100.64.0.2"), "Hello again!")
+        assert visits(two, at("100.64.0.1"), "Hello again!") == count + 1
+        certificates = {one.succeed(f"curl -sS -o /dev/null -w '%{{certs}}' {at(f'100.64.0.{n}')} | grep -m1 'Serial'") for n in (1, 2)}
+        assert len(certificates) == 2, certificates
+        # By hand, this now works, and has nothing to change.
+        workerd = two.succeed("docker ps -q --no-trunc -f name=workerd")
+        alice(two, "docker compose up -d")
+        assert two.succeed("docker ps -q --no-trunc -f name=workerd") == workerd
 
-with subtest("one machine: an update"):
-    edit("s/Hello!/Hello again!/")
-    deploy(one)
-    count = visits(one, LOCAL, "Hello again!")
-    assert count == 4, count  # The script made a visit.
+    with subtest("the domain has an address for each machine, and works while one is away"):
+        point_domain("100.64.0.1", "100.64.0.2")
+        one.succeed("docker stop workerme-caddy-1")
+        for _ in range(4):
+            visits(two, https(), "Hello again!")
+        one.succeed("docker start workerme-caddy-1")
+        point_domain("100.64.0.1")
 
-with subtest("two machines, one of them new, each with its own certificate"):
-    configure(two)
-    deploy(one, two)
-    assert running(two) == SERVICES
-    count = visits(one, at("100.64.0.2"), "Hello again!")
-    assert visits(two, at("100.64.0.1"), "Hello again!") == count + 1
-    certificates = {one.succeed(f"curl -sS -o /dev/null -w '%{{certs}}' {at(f'100.64.0.{n}')} | grep -m1 'Serial'") for n in (1, 2)}
-    assert len(certificates) == 2, certificates
-    # By hand, this now works, and has nothing to change.
-    workerd = two.succeed("docker ps -q --no-trunc -f name=workerd")
-    alice(two, "docker compose up -d")
-    assert two.succeed("docker ps -q --no-trunc -f name=workerd") == workerd
 
-with subtest("the domain has an address for each machine, and works while one is away"):
-    point_domain("100.64.0.1", "100.64.0.2")
-    one.succeed("docker stop workerme-caddy-1")
-    for _ in range(4):
-        visits(two, https(), "Hello again!")
-    one.succeed("docker start workerme-caddy-1")
-    point_domain("100.64.0.1")
-
-with subtest("only the tailnet reaches the app, and only this machine seal"):
-    expected = ["100.64.0.1:443", "100.64.0.1:7000", "127.0.0.1:8080", "127.0.0.1:9000"]
-    assert listening(one) == expected, listening(one)
-    two.succeed("curl -sS -m 3 http://100.64.0.1:7000/ready")
-    for port in (8080, 9000):
-        two.fail(f"curl -sS -m 3 http://100.64.0.1:{port}")
-    assert reached(lan_address(one), 80, 443, 2019, 7000, 8080, 9000) == []
-    # A neighbour that knows the private address. Without a firewall, Linux lets it in.
-    store.succeed(f"ip route add 100.64.0.1 via {lan_address(one)}")
-    print("NEIGHBOUR reached", reached("100.64.0.1", 80, 443, 2019, 7000, 8080, 9000))
-    assert reached("100.64.0.1", 2019, 8080, 9000) == []
-
-with subtest("an update while the app is in use"):
-    before = visits(one, LOCAL, "Hello again!")
-    start_visits(one, at("100.64.0.1"))
-    start_visits(two, at("100.64.0.2"))
-    edit("s/Hello!/Hello v3!/")
-    deploy(one, two)
-    answered = 0
-    for machine in (one, two):
-        answers, gap = stop_visits(machine, "update")
-        answered += answers
-        assert gap < 15
-    after = visits(one, LOCAL, "Hello v3!")
-    assert after > before + answered, f"lost visits: {before} + {answered} > {after}"
-
-for name, change in {
-    "an app that doesn't start": '1a throw new Error("broken");',
-    "an app that starts, and fails": "s/return new Response/throw new Error/",
-}.items():
-    with subtest(f"{name} stops the deployment"):
+def update():
+    start_app(one, two)
+    with subtest("an update while the app is in use"):
+        visits(one, at("100.64.0.1"))
+        visits(two, at("100.64.0.2"))
+        before = visits(one, LOCAL)
+        start_visits(one, at("100.64.0.1"))
         start_visits(two, at("100.64.0.2"))
-        edit(change)
-        assert "alice@two" not in deploy(one, two, fails=True)
-        assert stop_visits(two, name)[1] < 15
-        visits(two, LOCAL, "Hello v3!")
+        edit("s/Hello!/Hello again!/")
+        deploy(one, two)
+        answered = 0
+        for machine in (one, two):
+            answers, gap = stop_visits(machine, "update")
+            answered += answers
+            assert gap < 15
+        after = visits(one, LOCAL, "Hello again!")
+        assert after > before + answered, f"lost visits: {before} + {answered} > {after}"
 
-with subtest("going back to the earlier version"):
-    edit("s/Hello!/Hello v3!/")
-    deploy(one, two)
-    count = visits(one, LOCAL, "Hello v3!")
-    assert visits(two, LOCAL, "Hello v3!") == count + 1
 
-with subtest("a config.capnp, with a secret of the app, on another interface"):
-    store.succeed(f"rm -rf /root/app && cp -r --no-preserve=mode {CAPNP} /root/app")
-    serve = "SERVE=config.capnp --directory-path=do-storage=/data"
-    private = ("PRIVATE_IP=100.64.0.9", "PRIVATE_INTERFACE=eth1")  # The first is out of date.
-    configure(one, serve, "GREETING=secret", *private, WORKERD_CLUSTER_BUCKET="s3://my-bucket/other")
-    deploy(one)
-    assert one.succeed(f"curl -sSf {LOCAL}") == "secret 2"
-    assert f"{lan_address(one)}:7000" in listening(one), listening(one)
+def broken():
+    start_app(one, two)
+    visits(two, at("100.64.0.2"))
+    for name, change in {
+        "an app that doesn't start": '1a throw new Error("broken");',
+        "an app that starts, and fails": "s/return new Response/throw new Error/",
+    }.items():
+        with subtest(f"{name} stops the deployment"):
+            start_visits(two, at("100.64.0.2"))
+            edit(change)
+            assert "alice@two" not in deploy(one, two, fails=True)
+            assert stop_visits(two, name)[1] < 15
+            visits(two, LOCAL)
 
-with subtest("the public variant"):
-    configure(one, "HTTPS_IP=0.0.0.0", "COMPOSE_PROFILES=public")
-    edit("s/Hello!/Hello v3!/")
-    deploy(one)
-    assert running(one) == sorted([*SERVICES, "workerme-cloudflare-ddns-1"])
-    store.wait_until_succeeds(f"host example.com | grep -F {lan_address(one)}")
-    count = visits(store, https(), "Hello v3!")
-    assert reached(lan_address(one), 80, 2019, 7000, 8080, 9000) == []
+    with subtest("going back to the earlier version"):
+        edit("")
+        deploy(one)
+        count = visits(one, LOCAL)
+        assert visits(two, LOCAL) == count + 1
 
-with subtest("secrets"):
-    assert "SEAL_KEY_0=" + "07" * 32 in environment(one, "seal")
-    ours = environment(one, "workerd")
-    assert "WORKERD_CLUSTER_KEY=" in ours
-    assert "07" * 32 not in ours and "cloudflare-token-0123456789abcdef0123456" not in ours, ours
 
-with subtest("reboot, with the private address appearing late"):
-    two.shutdown()
-    one.shutdown()
-    two.start()
-    two.wait_until_succeeds("docker inspect -f '{{.RestartCount}}' workerme-workerd-1 | grep -v '^0$'")
-    two.fail("ip address show | grep 100.64")
-    assert visits(two, LOCAL, "Hello v3!") == count + 1
-    one.start()
-    assert visits(one, LOCAL, "Hello v3!") == count + 2
-    assert visits(one, at("100.64.0.2"), "Hello v3!") == count + 3
-    print("REBOOT", two.succeed("systemctl show -P ActiveEnterTimestampMonotonic tailscaled; docker inspect -f '{{.RestartCount}} {{.State.StartedAt}}' workerme-workerd-1 workerme-caddy-1; date"))
-    check_store()
+def variants():
+    start_app(one)
+    with subtest("a config.capnp, with a secret of the app, on another interface"):
+        store.succeed(f"rm -rf /root/app && cp -r --no-preserve=mode {CAPNP} /root/app")
+        serve = "SERVE=config.capnp --directory-path=do-storage=/data"
+        private = ("PRIVATE_IP=100.64.0.9", "PRIVATE_INTERFACE=eth1")  # The first is out of date.
+        configure(one, serve, "GREETING=secret", *private, WORKERD_CLUSTER_BUCKET="s3://my-bucket/other")
+        deploy(one)
+        assert one.succeed(f"curl -sSf {LOCAL}") == "secret 2"
+        assert f"{lan_address(one)}:7000" in listening(one), listening(one)
+
+    with subtest("the public variant"):
+        configure(one, "HTTPS_IP=0.0.0.0", "COMPOSE_PROFILES=public")
+        edit("s/Hello!/Hello again!/")
+        deploy(one)
+        assert running(one) == sorted([*SERVICES, "workerme-cloudflare-ddns-1"])
+        wait(store, f"host example.com | grep -F {lan_address(one)}")
+        visits(store, https(), "Hello again!")
+        assert reached(store, [lan_address(one)], 80, 443, 2019, 7000, 8080, 9000) == [[443]]
+
+    with subtest("secrets"):
+        assert "SEAL_KEY_0=" + "07" * 32 in environment(one, "seal")
+        ours = environment(one, "workerd")
+        assert "WORKERD_CLUSTER_KEY=" in ours
+        assert "07" * 32 not in ours and "cloudflare-token-0123456789abcdef0123456" not in ours, ours
+
+
+def reboot():
+    start_app(one, two)
+    with subtest("reboot, with the private address appearing late"):
+        count = visits(two, LOCAL)
+        for machine in (two, one):
+            machine.execute("poweroff", check_output=False)
+        for machine in (two, one):
+            machine.wait_for_shutdown()
+        two.start()
+        one.start()
+        for machine in (two, one):
+            wait(machine, "docker inspect -f '{{.RestartCount}}' workerme-workerd-1 | grep -v '^0$'")
+            machine.fail("ip address show | grep 100.64")
+            machine.succeed("systemctl start tailscaled")
+        assert visits(two, LOCAL) == count + 1
+        assert visits(one, LOCAL) == count + 2
+        assert visits(one, at("100.64.0.2")) == count + 3
+        check_store()
+
+
+globals()[os.environ["scenario"]]()

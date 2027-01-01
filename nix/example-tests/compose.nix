@@ -72,24 +72,56 @@ let
     caddy-image
     ddns-image
   ];
+  # Docker's disk with the images, so that no machine spends its time on loading them.
+  docker-disk =
+    (testers.runNixOSTest {
+      name = "docker-disk";
+      nodes.machine = {
+        imports = [ ./vm.nix ];
+        virtualisation.docker.enable = true;
+        virtualisation.emptyDiskImages = [ 4096 ];
+        virtualisation.fileSystems."/var/lib/docker" = {
+          device = "/dev/vdb";
+          fsType = "ext4";
+          autoFormat = true;
+        };
+      };
+      testScript = ''
+        for image in "${toString images}".split():
+            machine.succeed(f"docker load -i {image}")
+        machine.shutdown()
+        (machine.state_dir / "empty0.qcow2").copy(driver.out_dir / "disk.qcow2")
+      '';
+    })
+    + "/disk.qcow2";
   machine =
-    { pkgs, ... }:
+    { config, pkgs, ... }:
+    let
+      qemu-img = "${config.virtualisation.qemu.package}/bin/qemu-img";
+    in
     {
       imports = [ ./machine.nix ];
       virtualisation.docker.enable = true;
       networking.firewall.enable = false; # As on most distributions.
       virtualisation.memorySize = 2048;
-      virtualisation.diskSize = 4096;
+      virtualisation.qemu.drives = [
+        {
+          # Of its own, above that one, and the same after a reboot.
+          file = "$([ -e docker.qcow2 ] || ${qemu-img} create -q -f qcow2 -F qcow2 -b ${docker-disk} docker.qcow2; echo docker.qcow2)";
+          deviceExtraOpts.serial = "docker";
+        }
+      ];
+      virtualisation.fileSystems."/var/lib/docker" = {
+        device = "/dev/disk/by-id/virtio-docker";
+        fsType = "ext4";
+        options = [ "barrier=0" ];
+      };
       environment.systemPackages = [ pkgs.rsync ];
       users.users.alice.extraGroups = [ "docker" ];
       systemd.services.example = {
         wantedBy = [ "multi-user.target" ];
-        requires = [ "docker.service" ];
-        after = [ "docker.service" ];
         unitConfig.ConditionPathExists = "!/home/alice/workerme";
-        path = [ pkgs.docker ];
         script = ''
-          ${lib.concatMapStrings (image: "docker load < ${image}\n") images}
           install -d -o alice /home/alice/workerme
           install -o alice ${../../examples}/{compose/compose.yml,.env.example} /home/alice/workerme/
         '';
@@ -98,17 +130,26 @@ let
       };
     };
 in
-testers.runNixOSTest {
-  name = "example-compose";
-  nodes = {
-    store = ./store.nix;
-    one = machine;
-    two = machine;
-  };
-  testScript = ''
-    EXAMPLES = "${../../examples}"
-    CAPNP = "${./capnp}"
-    ${builtins.readFile ./common.py}
-    ${builtins.readFile ./compose.py}
-  '';
-}
+callPackage ./scenarios.nix { }
+  [
+    "first"
+    "second"
+    "update"
+    "broken"
+    "variants"
+    "reboot"
+  ]
+  {
+    name = "example-compose";
+    nodes = {
+      store = ./store.nix;
+      one = machine;
+      two = machine;
+    };
+    testScript = ''
+      EXAMPLES = "${../../examples}"
+      CAPNP = "${./capnp}"
+      ${builtins.readFile ./common.py}
+      ${builtins.readFile ./compose.py}
+    '';
+  }
