@@ -5,7 +5,6 @@
     { self, nixpkgs, ... }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
-      arm = pkgs.pkgsCross.aarch64-multiplatform;
       packages = self.packages.x86_64-linux;
       s3Test =
         name:
@@ -21,17 +20,12 @@
     {
       packages.x86_64-linux = {
         seal = pkgs.callPackage ./nix/seal/package.nix { };
-        seal-image = pkgs.callPackage ./nix/seal/image.nix { inherit (packages) seal; };
-        seal-image-arm64 = arm.callPackage ./nix/seal/image.nix {
-          seal = arm.callPackage ./nix/seal/package.nix { };
-        };
         workerd = pkgs.callPackage ./nix/workerd/package.nix { };
         update-workerd = pkgs.writeShellApplication {
           name = "update-workerd";
           runtimeInputs = with pkgs; [
             curl
             jq
-            nix-prefetch-docker
             nix-prefetch-git
           ];
           text = builtins.readFile ./nix/workerd/update.sh;
@@ -45,8 +39,8 @@
         workerd = ./nix/workerd/module.nix;
       };
 
-      # `nix flake check` runs S3's own test suite and workerd's cluster tests through seal, and both
-      # examples in virtual machines.
+      # `nix flake check` runs S3's own test suite and workerd's cluster tests through seal, and the
+      # NixOS example in virtual machines.
       checks.x86_64-linux = {
         inherit (packages) seal workerd;
         s3-suite = s3Test "suite";
@@ -68,9 +62,6 @@
                 ${pkgs.callPackage ./nix/workerd/cluster-tests.nix { }}
               touch $out
             '';
-        example-compose = pkgs.callPackage ./nix/example-tests/compose.nix {
-          inherit (packages) seal-image;
-        };
         example-nixos = pkgs.callPackage ./nix/example-tests/nixos.nix {
           inherit (self) nixosModules;
         };
