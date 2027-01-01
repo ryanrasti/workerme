@@ -89,10 +89,10 @@ expect "200 $date" --upload-file body "$url/bucket/200?x-id=UploadPart"
 
 # A write that may have happened is a 503, and is never sent twice.
 expect "503 " --upload-file body "$url/bucket/drop"
-expect "503 " --request POST "$url/bucket/cut?uploads"
-expect "503 " --data "$complete" "$url/bucket/cut?$upload"
-expect "503 " --request POST "$url/bucket/200?uploads" # Has an empty body.
-expect "500 $date" --request POST "$url/bucket/failed?uploads"
+expect "503 $date" --request POST "$url/bucket/cut?uploads"
+expect "503 $date" --data "$complete" "$url/bucket/cut?$upload"
+expect "503 $date" --request POST "$url/bucket/200?uploads" # Has an empty body.
+expect "503 $date" --request POST "$url/bucket/failed?uploads"
 expect "503 $date" --request DELETE "$url/bucket/503"
 [[ $(grep -c 'DELETE /bucket/503' store.log) == 1 ]] || fail "sent a write again"
 
@@ -127,7 +127,7 @@ expect "501 " --header 'If-Match;' "$url/bucket/200"
 expect "501 " --head --header 'If-Match;' "$url/bucket/200"
 expect "501 " "$url/"
 # Before it reads a form, signed or not.
-expect "501 " --form key=200 --form file=@body "$url/bucket"
+expect "400 " --form key=200 --form file=@body "$url/bucket"
 python3 - << 'PYTHON'
 import socket
 form = socket.create_connection(("127.0.0.1", 7220), timeout=10)
@@ -140,7 +140,7 @@ start = (
     b'--b\r\nContent-Disposition: form-data; name="file"; filename="f"\r\n\r\n'
 )
 form.sendall(b"%x\r\n%s\r\n" % (len(start), start))
-assert form.recv(100).startswith(b"HTTP/1.1 501 ")  # Though the form hasn't ended.
+assert form.recv(100).startswith(b"HTTP/1.1 400 ")  # Though the form hasn't ended.
 PYTHON
 [[ $(s3 --user client:wrong "$url/bucket/200") == 403* ]] || fail "took a wrong secret"
 [[ $(s3 --user other:client-secret "$url/bucket/200") == 403* ]] || fail "took a wrong ID"

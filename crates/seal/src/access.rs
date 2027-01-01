@@ -52,8 +52,8 @@ fn is_xml(c: char) -> bool {
 #[async_trait::async_trait]
 impl S3Access for Known {
     async fn check(&self, context: &mut S3AccessContext<'_>) -> S3Result<()> {
-        // `s3s` has refused wrong signatures, by the `set_auth` in `service`, but it lets requests without
-        // any through.
+        // `s3s` has already refused wrong signatures. Refusing requests without one is up to this: its
+        // default `check`, which this replaces, does the same.
         if context.credentials().is_none() {
             return Err(s3_error!(AccessDenied, "the request isn't signed"));
         }

@@ -5,10 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aws_sdk_s3::config::interceptors::{
-    AfterDeserializationInterceptorContextRef, BeforeDeserializationInterceptorContextRef,
-    BeforeTransmitInterceptorContextRef,
-};
+use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextRef;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{
     BehaviorVersion, ConfigBag, Intercept, Region, RequestChecksumCalculation,
@@ -18,12 +15,12 @@ use aws_sdk_s3::error::BoxError;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
-use hyper::header::{CONTENT_TYPE, DATE, HeaderValue};
-use hyper::{Method, Request, StatusCode};
+use hyper::header::{DATE, HeaderValue};
+use hyper::{Request, StatusCode};
 use s3s::auth::SimpleAuth;
 use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::service::{S3Service, S3ServiceBuilder};
-use s3s::{HttpError, HttpResponse, s3_error};
+use s3s::{HttpError, HttpResponse};
 
 use crate::access::Known;
 use crate::object::Keys;
@@ -56,6 +53,8 @@ impl Service {
         accepted.sig_v4_allowed_services = vec!["s3".into()];
         accepted.allow_presigned_url = false;
         accepted.allow_post_signature = false;
+        // `s3s` reads a form's fields before it asks `Known`. This refuses them at the first.
+        accepted.form_max_parts = 0;
         // Or `x-id` would choose the operation.
         accepted.operation_id_routing = false;
 
@@ -88,18 +87,16 @@ impl Service {
 
     pub async fn call(&self, request: Request<Incoming>) -> Result<HttpResponse, HttpError> {
         let request = request.map(|body| s3s::Body::http_body(ClientBody(Some(body))));
-        if is_form(&request) {
-            // `s3s` would read it all into memory before it asked `Known`.
-            let refusal = s3_error!(NotImplemented, "form uploads");
-            return refusal.to_http_response().map_err(|e| HttpError::from_std_error(Box::new(e)));
+        let from_store = Arc::<Mutex<FromStore>>::default();
+        let mut answer = FROM_STORE.scope(from_store.clone(), self.0.call(request)).await?;
+        let FromStore { status, date } = std::mem::take(&mut *from_store.lock().unwrap());
+        if let Some(date) = date {
+            answer.headers_mut().insert(DATE, date);
         }
-        let store_date = Arc::<Mutex<Option<HeaderValue>>>::default();
-        let mut answer = STORE_DATE.scope(store_date.clone(), self.0.call(request)).await?;
-        if let Some(date) = &*store_date.lock().unwrap() {
-            answer.headers_mut().insert(DATE, date.clone());
-        } else if answer.status() == StatusCode::INTERNAL_SERVER_ERROR {
-            // The store didn't answer, or not properly, so whether the request had any effect isn't
-            // known. Clients should hear that as a 503.
+        // If the 500 isn't the store's, such as when it didn't answer, whether the request had any effect
+        // isn't known. Clients should hear that as a 503.
+        let failed = StatusCode::INTERNAL_SERVER_ERROR;
+        if answer.status() == failed && status != Some(failed.as_u16()) {
             *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
         }
         // They are of the ciphertext.
@@ -110,15 +107,6 @@ impl Service {
         }
         Ok(answer)
     }
-}
-
-/// Whether `s3s` would read the request as a form.
-fn is_form<T>(request: &Request<T>) -> bool {
-    let form = b"multipart/form-data";
-    let is_form = |value: &HeaderValue| {
-        value.as_bytes().get(..form.len()).is_some_and(|start| start.eq_ignore_ascii_case(form))
-    };
-    request.method() == Method::POST && request.headers().get_all(CONTENT_TYPE).iter().any(is_form)
 }
 
 /// Read to its end even if seal answers before that: closing the connection on a client that still sends
@@ -163,14 +151,20 @@ impl Drop for ClientBody {
     }
 }
 
-tokio::task_local! {
-    /// The `Date` of the store's answer to the last request, if it has answered in full. workerd stops serving
-    /// if its clock is far from the store's, and it must not take seal's clock, which is its own, for
-    /// that.
-    static STORE_DATE: Arc<Mutex<Option<HeaderValue>>>;
+/// What clients need of the store's last answer, and the SDK leaves out.
+#[derive(Default)]
+struct FromStore {
+    status: Option<u16>,
+    /// workerd stops serving if its clock is far from the store's, and it must not take seal's clock, which
+    /// is its own, for that.
+    date: Option<HeaderValue>,
 }
 
-/// Keeps `STORE_DATE`, as the SDK's answers don't have it.
+tokio::task_local! {
+    static FROM_STORE: Arc<Mutex<FromStore>>;
+}
+
+/// Keeps `FROM_STORE`.
 #[derive(Debug)]
 struct Observer;
 
@@ -179,42 +173,16 @@ impl Intercept for Observer {
         "Observer"
     }
 
-    fn read_before_transmit(
-        &self,
-        _: &BeforeTransmitInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
-        _: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
-        let _ = STORE_DATE.try_with(|date| *date.lock().unwrap() = None);
-        Ok(())
-    }
-
     fn read_before_deserialization(
         &self,
         context: &BeforeDeserializationInterceptorContextRef<'_>,
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        let date = context.response().headers().get("date").and_then(|date| date.parse().ok());
-        let _ = STORE_DATE.try_with(|store_date| *store_date.lock().unwrap() = date);
-        Ok(())
-    }
-
-    fn read_after_deserialization(
-        &self,
-        context: &AfterDeserializationInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
-        _: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
-        // An answer cut short is none, even if it began with a 200. An error from the store is an
-        // answer, even with a 200, but then it has a code.
         let response = context.response();
-        let body = response.body().bytes().unwrap_or_default();
-        let is_error =
-            !response.status().is_success() || body.windows(6).any(|text| text == b"<Code>");
-        if context.output_or_error().is_err_and(|e| !(e.is_operation_error() && is_error)) {
-            let _ = STORE_DATE.try_with(|date| *date.lock().unwrap() = None);
-        }
+        let date = response.headers().get("date").and_then(|date| date.parse().ok());
+        let answer = FromStore { status: Some(response.status().as_u16()), date };
+        let _ = FROM_STORE.try_with(|from_store| *from_store.lock().unwrap() = answer);
         Ok(())
     }
 }
