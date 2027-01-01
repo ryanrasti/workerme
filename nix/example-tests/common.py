@@ -9,9 +9,14 @@ def https():
     return f"--cacert /root/ca.pem https://{HOST}"
 
 
+def wait(machine, command):
+    """Retries without the second in between that the test driver takes. The whole test has a time limit."""
+    return machine.succeed(f"until {command}; do sleep 0.1; done")
+
+
 def visits(machine, url, greeting="Hello!"):
     """The count that examples/hello answers, once it does."""
-    answer = machine.wait_until_succeeds(f"curl -sSf -m 20 {url}/")
+    answer = wait(machine, f"curl -sSf -m 20 {url}/")
     match = re.fullmatch(rf"{greeting} Visit (\d+) to /", answer.strip())
     assert match, answer
     return int(match[1])
@@ -30,21 +35,24 @@ def environment(machine, program):
 
 def join_tailnet(*machines, options=""):
     """The addresses are 100.64.0.1 and so on, in this order."""
-    store.wait_for_open_port(8443)
-    store.succeed("headscale users create test")
+    for machine in machines:
+        machine.succeed("systemctl start --no-block tailscaled")
+    wait(store, "headscale users create test")
     key = store.succeed("headscale preauthkeys create --user 1 --reusable").strip()
     for number, machine in enumerate(machines, 1):
-        machine.wait_for_unit("tailscaled.service")
+        machine.succeed("systemctl start tailscaled")
         machine.succeed(f"tailscale up --login-server https://store:8443 --auth-key {key} {options}")
         assert machine.succeed("tailscale ip -4").strip() == f"100.64.0.{number}"
 
 
 def wait_for_internet(*machines):
     for port in (53, 443, 7070, 8001, 15000):
-        store.wait_for_open_port(port)
-    root = store.wait_until_succeeds("curl -sSfk https://127.0.0.1:15000/roots/0")
+        wait(store, f"nc -z localhost {port}")
+    root = store.succeed("curl -sSfk https://127.0.0.1:15000/roots/0")
     for machine in (store, *machines):
         machine.succeed(f"echo '{root}' > /root/ca.pem")
+    for machine in machines:
+        machine.succeed("systemctl start sshd")  # Or waits for it.
 
 
 def cloudflare(method, path, body=None):
@@ -62,9 +70,19 @@ def lan_address(machine):
     return store.succeed(f"getent ahostsv4 {machine.name} | head -1 | cut -d' ' -f1").strip()
 
 
-def reached(address, *ports):
-    """Those of the ports that the store, which isn't in the tailnet, can connect to."""
-    return [port for port in ports if store.execute(f"timeout 3 bash -c '</dev/tcp/{address}/{port}'")[0] == 0]
+def reached(machine, addresses, *ports):
+    """Those of the ports that the machine can connect to, for each address.
+
+    A firewall doesn't answer, so this tries them all at once, for 2 seconds. That they don't answer only
+    counts if SSH, which every machine has open, does in a quarter of that."""
+    tries = [(address, port, 0.5 if port == 22 else 2) for address in addresses for port in (22, *ports)]
+    command = " ".join(
+        f"timeout {limit} bash -c '</dev/tcp/{address}/{port}' && echo {address} {port} &" for address, port, limit in tries
+    )
+    while True:
+        found = machine.succeed(f"{command} wait").splitlines()
+        if all(f"{address} 22" in found for address in addresses):
+            return [[port for port in ports if f"{address} {port}" in found] for address in addresses]
 
 
 def start_visits(machine, url):
