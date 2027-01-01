@@ -25,6 +25,8 @@ update='
       echo ": the app answers $status"
       case $status in [234]*) exit 0 ;; *) break ;; esac
     fi
+    # An app that stops as it starts stays like that.
+    [ "$(docker inspect -f "{{.RestartCount}}" "$(docker compose ps -aq workerd)")" -lt 5 ] || break
     sleep 1
   done
   docker compose logs --tail 20 workerd
