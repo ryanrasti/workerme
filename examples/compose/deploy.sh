@@ -34,7 +34,8 @@ update='
 for machine in "$@"; do
   echo "== $machine"
   rsync -a "$(dirname "$0")/compose.yml" "$machine:workerme/"
-  # Files that are the same as in app/ take no copying. workerd's user must be able to read them.
-  rsync -a --chmod=a+rX --delete --link-dest=../app "$app/" "$machine:workerme/new/"
+  # Files that are the same as in app/ take no copying. In the Nix store, all have one time, so this compares
+  # their contents, and are read-only. workerd's user must be able to read them.
+  rsync -ac --chmod=u+w,a+rX --delete --link-dest=../app "$app/" "$machine:workerme/new/"
   ssh -n "$machine" "$update"
 done

@@ -39,6 +39,7 @@ path/to/examples/nixos/deploy.sh machine-a machine-b       # NixOS, in the folde
 
 The app is a wrangler project with `"no_bundle": true`, like [`examples/hello`](examples/hello). One in
 TypeScript or with npm packages needs bundling first, which `compose.yml` and the NixOS option `app` explain.
+[`examples/cloudflare-os`](examples/cloudflare-os) builds Cloudflare OS as such an app.
 
 This updates one machine at a time and restarts its workerd, which hands its Durable Objects to the others.
 If the app doesn't start on a machine, or its front page fails, the script stops there, and the rest keep the
