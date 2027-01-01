@@ -36,6 +36,8 @@ expect "304 $date" --header 'If-None-Match: "e"' "$url/bucket/304"
 expect "404 $date" --head "$url/bucket/404"
 expect "503 $date" --upload-file body "$url/bucket/503"
 expect "500 $date" --upload-file body "$url/bucket/500"
+# Following it would go around seal.
+expect "503 $date" --upload-file body "$url/bucket/307"
 
 # An early answer is passed on at once, and the rest of the upload isn't sent.
 expect "412 $date" --max-time 20 --upload-file body --header 'If-None-Match: *' "$url/bucket/412"
@@ -80,7 +82,7 @@ logged "seal left a download"
 # XML can carry a tab, so a name may have one.
 expect "200 $date" --upload-file body "$url/bucket/a%09/200"
 
-# A form is an object like any other, unless it's POSTed.
+# A form is an object like any other.
 expect "200 $date" --upload-file body --header 'Content-Type: multipart/form-data; boundary=b' \
   "$url/bucket/form"
 
@@ -112,7 +114,7 @@ expect "400 " --upload-file body "$url/bucket/a%01"
 expect "400 " --request POST "$url/bucket/a%01?uploads"
 expect "400 " --upload-file body "$url/bucket/a%EF%BF%BF"
 expect "400 " --upload-file body "$url/bucket/a%EF%BF%BE"
-# Conditions that s3s would ignore.
+# Conditions that S3 doesn't have for the operation, or that are empty.
 since='Sat, 01 Jan 2000 00:00:00 GMT'
 expect "501 " --upload-file body --header "If-Unmodified-Since: $since" "$url/bucket/200"
 expect "501 " --upload-file body --header "If-Modified-Since: $since" "$url/bucket/200"
@@ -126,8 +128,8 @@ expect "501 " --data "$complete" --header 'If-None-Match;' "$url/bucket/200?$upl
 expect "501 " --header 'If-Match;' "$url/bucket/200"
 expect "501 " --head --header 'If-Match;' "$url/bucket/200"
 expect "501 " "$url/"
-# Before it reads a form, signed or not.
-expect "400 " --form key=200 --form file=@body "$url/bucket"
+expect "501 " --form key=200 --form file=@body "$url/bucket"
+# Before it reads the body.
 python3 - << 'PYTHON'
 import socket
 form = socket.create_connection(("127.0.0.1", 7220), timeout=10)
@@ -140,12 +142,28 @@ start = (
     b'--b\r\nContent-Disposition: form-data; name="file"; filename="f"\r\n\r\n'
 )
 form.sendall(b"%x\r\n%s\r\n" % (len(start), start))
-assert form.recv(100).startswith(b"HTTP/1.1 400 ")  # Though the form hasn't ended.
+assert form.recv(100).startswith(b"HTTP/1.1 403 ")  # Though the form hasn't ended.
 PYTHON
 [[ $(s3 --user client:wrong "$url/bucket/200") == 403* ]] || fail "took a wrong secret"
 [[ $(s3 --user other:client-secret "$url/bucket/200") == 403* ]] || fail "took a wrong ID"
 [[ $(curl --silent --output /dev/null --write-out '%{http_code}' "$url/bucket/200") == 403 ]] ||
   fail "took an unsigned request"
+# One spelling of each URL, and one value for each parameter and header.
+expect "400 " "$url/bucket/a%2F200"
+expect "400 " "$url/bucket/%32%30%30"
+expect "400 " "$url/bucket/%FF"
+expect "400 " "$url/bucket/a+200"
+expect "400 " "$url/bucket?list-type=2&prefix=a/b"
+expect "400 " "$url/bucket?list-type=2&prefix=a&prefix=b"
+expect "400 " --upload-file body --header 'Content-Type: a' --header 'content-type: b' "$url/bucket/200"
+# Signed too long ago, or for another service.
+expect "403 " --header 'x-amz-date: 20000101T000000Z' "$url/bucket/200"
+hash="x-amz-content-sha256: $(sha256sum < /dev/null | cut -d ' ' -f 1)"
+expect "400 " --header "$hash" --aws-sigv4 "aws:amz:$region:sts" "$url/bucket/200"
+expect "501 " --header 'x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD' "$url/bucket/200"
+# Bodies that aren't the ones signed.
+expect "400 " --request POST --data "$complete" --header "$hash" "$url/bucket/200?$upload"
+expect "400 " --request PUT --data x --header "$hash" "$url/bucket"
 [[ $(wc -l < store.log) == "$puts" ]] || fail "a refused request reached the store"
 
 # A client that reads the answer only once it has sent its whole body still gets it.

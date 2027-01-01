@@ -1,9 +1,14 @@
 //! Runs the proxy, configured by its environment (README.md).
 
 mod access;
+mod error;
 mod object;
 mod proxy;
+mod request;
 mod service;
+mod signature;
+mod store;
+mod xml;
 
 use std::env;
 use std::sync::Arc;
@@ -61,7 +66,7 @@ fn config() -> Result<Config, Error> {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let proxy = Arc::new(Service::new(config()?));
+    let proxy = Arc::new(Service::new(config()?)?);
     let listen = env::var("SEAL_LISTEN").unwrap_or_else(|_| "127.0.0.1:9000".into());
     let listener = TcpListener::bind(&listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);

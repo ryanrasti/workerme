@@ -5,10 +5,16 @@ it verifies the client's signature, transforms the body, and signs the request t
 the store's own credentials, so pointing one at seal changes only its endpoint.
 
 [`src/object.rs`](src/object.rs) and [`src/object/block.rs`](src/object/block.rs) specify the format
-of objects. [`s3s`](https://github.com/s3s-project/s3s) verifies signatures and parses requests, and
-the AWS SDK sends the store's. [`src/service.rs`](src/service.rs) sets both up,
-[`src/access.rs`](src/access.rs) says which requests are accepted, and [`src/proxy.rs`](src/proxy.rs)
-has the operations.
+of objects. A request goes through these, in order:
+
+- [`src/request.rs`](src/request.rs) parses its URL, in one spelling only;
+- [`src/signature.rs`](src/signature.rs) checks its signature, with the AWS SDK's `aws-sigv4`, and its body's hash;
+- [`src/access.rs`](src/access.rs) says which operations, parameters and headers are accepted;
+- [`src/proxy.rs`](src/proxy.rs) has the operations, which encrypt and decrypt;
+- [`src/store.rs`](src/store.rs) signs and sends the store's requests, with `hyper` and `rustls`.
+
+[`src/service.rs`](src/service.rs) ties them together, and [`src/xml.rs`](src/xml.rs) changes XML, with
+`quick-xml`.
 
 ## Running it
 
@@ -19,9 +25,6 @@ has the operations.
 | `AWS_ENDPOINT_URL` | The store, `http[s]://<host>[:<port>]`. Requests are path-style |
 | `AWS_REGION` | The store's region; `auto` by default, as for R2 |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The store's credentials, which clients must sign with too |
-
-The AWS SDK also reads `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`: unless you want the store's requests
-to go through a proxy, leave them unset.
 
 On NixOS, use the module `nixosModules.seal` ([`nix/seal/module.nix`](../../nix/seal/module.nix)).
 
@@ -43,8 +46,13 @@ suite ([`nix/s3-tests`](../../nix/s3-tests)).
 - workerd's cluster and R2 binding send only the requests in the table, never copies, `DeleteObjects`
   or `aws-chunked` bodies.
 - **Unknown query parameters:** refuse them, as one that seal ignored could change what a request means.
-- **Signatures:** only SigV4 in the `Authorization` header, at most 15 minutes old. No presigned URLs or
-  form uploads: a POST with `Content-Type: multipart/form-data` is refused, CreateMultipartUpload included.
+- **Signatures:** only SigV4 in the `Authorization` header, at most 15 minutes old, for S3 in any region. No
+  presigned URLs or form uploads. `host` and all `x-amz-*` headers must be signed. As in S3, others needn't be:
+  workerd signs none, conditions and ranges included.
+- **Body hashes:** if the client signed one, the store doesn't get the last block until it's checked. workerd
+  signs `UNSIGNED-PAYLOAD`, which is accepted: then only the connection protects the body.
+- **URLs:** refuse any spelling but SigV4's, `.` and `..` in paths, and repeated parameters, so nobody can read
+  one differently. Refuse repeated headers too.
 - **Range reads** need the object's first block too. A second request gets the others, with `If-Match`
   and the first's ETag, so both are of one version.
 - **Upload IDs:** add random bytes to the store's ID when an upload is created, and strip them from
@@ -52,8 +60,10 @@ suite ([`nix/s3-tests`](../../nix/s3-tests)).
 - **Bad block:** an error, never "not found" or stored bytes. Mid-body, break the connection.
 - **Pass through unchanged:** ETags, errors and the store's `Date`. workerd's leader election and clock
   check depend on them. Never retry a request.
-- **No answer from the store, or one cut short:** a 503, as whether the request had any effect isn't known.
-  So is an answer, such as a 412, lost because the store closed the connection before it had read the upload.
+- **No answer from the store, one cut short, or an error after a 200:** a 503, as whether the request had any
+  effect isn't known. So is an answer, such as a 412, lost because the store closed the connection before it had
+  read the upload.
+- **Redirects:** a 503, as a client that followed one would send the store its plaintext.
 - **CompleteMultipartUpload:** if the store no longer lists the parts, let it answer: the request may be a
   repeat of one that succeeded.
 
@@ -66,13 +76,12 @@ suite ([`nix/s3-tests`](../../nix/s3-tests)).
 | Other `If-*` and `x-amz-*`, `Content-MD5`, `Content-Encoding: aws-chunked` | Refuse: ignoring one could change what the request means, as `x-amz-copy-source` makes a PUT a copy |
 | Others, but for those of signatures, lengths and ranges | Drop |
 
-Responses carry the headers that S3 defines and the store's `Date`. Lengths are the plaintext's, and
-the store's checksums, which cover the ciphertext, are dropped, from bodies too.
+Responses carry the store's headers, but for the connection's. Lengths are the plaintext's, and the store's
+checksums, which cover the ciphertext, are dropped, from bodies too.
 
-Stricter than S3: a malformed or multiple `Range`, an empty condition, a repeated `x-amz-meta-*` header,
-an object name of only whitespace, and a new object whose name has a character that XML can't carry, such
-as most control characters, are refused. An object stored without a `Content-Type` gets
-`application/octet-stream`.
+Stricter than S3: a malformed or multiple `Range`, an empty condition, a repeated header, an object name of
+only whitespace, and a new object whose name has a character that XML can't carry, such as most control
+characters, are refused.
 
 **Checksums:** seal doesn't support those a client sends or asks for. workerd has none, but many S3 SDKs
 send them by default: set `AWS_REQUEST_CHECKSUM_CALCULATION` and `AWS_RESPONSE_CHECKSUM_VALIDATION` to
