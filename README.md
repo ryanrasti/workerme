@@ -20,15 +20,14 @@ You'll need:
 
 Fill in a copy of [`.env.example`](examples/.env.example), the same for every machine. Then, on each machine:
 
-- **Docker Compose**: put it at `~/workerme/.env`. Give your domain an A record, "DNS only", for each
-  machine's Tailscale address.
-  Recommended: a firewall that lets in only Tailscale. The example listens only on the Tailscale address, but
-  Linux can still accept crafted packets for it from the local network.
+- **Docker Compose**: put it at `~/workerme/.env`. Recommended: a firewall that lets in only Tailscale. The
+  example listens only on the Tailscale address, but Linux can still accept crafted packets for it from the
+  local network.
 - **NixOS**: put it at `/etc/workerme.env`, readable by root only. Start from
-  [`examples/nixos`](examples/nixos), or add its `services.workerme` to your own configuration. It adds the DNS
-  records itself.
+  [`examples/nixos`](examples/nixos), or add its `services.workerme` to your own configuration.
 
-Only your Tailscale network can reach the app, unless you turn on the example's option to make it public.
+Each machine keeps its own DNS record for your domain. Only your Tailscale network can reach the app, unless
+you turn on the example's option to make it public.
 
 **Keep a copy of the seal key.** It is the only way to read data in the bucket. So, if you lose it, you will
 lose your data.
