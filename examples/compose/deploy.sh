@@ -20,7 +20,7 @@ update='
   docker compose up -d --force-recreate workerd
   docker compose up -d
   for _ in $(seq 60); do
-    if curl -fs "http://$ip:7000/ready"; then
+    if curl -fs -m 2 "http://$ip:7000/ready"; then
       status=$(curl -s -m 20 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/)
       echo ": the app answers $status"
       case $status in [234]*) exit 0 ;; *) break ;; esac
