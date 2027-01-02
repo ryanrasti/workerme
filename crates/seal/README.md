@@ -66,12 +66,14 @@ suite ([`nix/s3-tests`](../../nix/s3-tests)).
 - **Bad block:** an error, never "not found" or stored bytes. Mid-body, break the connection.
 - **Pass through unchanged:** ETags, errors' statuses and codes, and the store's `Date`. workerd's leader election and clock
   check depend on them. Never retry a request.
-- **No answer from the store, one cut short, or an error after a 200:** a 503, as whether the request had any
+- **No answer from the store, a 1xx, one cut short, or an error after a 200:** a 503, as whether the request had any
   effect isn't known. So is an answer, such as a 412, lost because the store closed the connection before it had
   read the upload.
 - **XML:** nothing is passed on as it came. seal reads the elements that it knows, and writes its own document
   of them, as another reader could find in the rest what seal didn't: an upload ID in a comment, for example.
   Of an error, that's `Code` and `Message`. Other errors, and answers without a document, get no body.
+- **Requests signed for the store's own host:** refuse them. They are seal's, and whoever saw one could send it
+  back to have the object opened.
 - **Redirects:** a 503, as a client that followed one would send the store its plaintext.
 - **CompleteMultipartUpload:** if the store no longer lists the parts, let it answer: the request may be a
   repeat of one that succeeded.

@@ -10,13 +10,13 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, DATE, HeaderValue};
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, DATE, HOST, HeaderValue};
 use hyper::http::request::Parts;
 use hyper::{Request, Response};
 
 use crate::access;
 use crate::body::{Body, full};
-use crate::error::{Error, invalid};
+use crate::error::{Error, denied, invalid};
 use crate::object::Keys;
 use crate::proxy::{self, Proxy};
 use crate::request::{Range, Target};
@@ -80,6 +80,11 @@ impl Service {
     ) -> Result<Response<Body>, Error> {
         let target = Target::parse(&head.uri)?;
         let payload = self.signer.verify(&head, SystemTime::now())?;
+        let host = head.headers.get(HOST).map(HeaderValue::as_bytes).unwrap_or_default();
+        if host.eq_ignore_ascii_case(self.store.host.as_bytes()) {
+            // It's one of seal's own. Whoever saw it could send it here to have the object opened.
+            return Err(denied("the request is signed for the store"));
+        }
         let operation = access::operation(&head.method, &target, !body.is_end_stream())?;
         let size = head.headers.get(CONTENT_LENGTH).map(|size| size.to_str().map(str::parse));
         let request = proxy::Request {

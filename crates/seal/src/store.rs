@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::body::Incoming;
-use hyper::header::{CONNECTION, CONTENT_LENGTH, DATE, HeaderName, HeaderValue};
+use hyper::header::{CONNECTION, CONTENT_LENGTH, DATE, HOST, HeaderName, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
@@ -27,6 +27,8 @@ const HOP_BY_HOP: [&str; 6] =
 pub struct Store {
     /// `<scheme>://<host>[:<port>]`. Requests to it are path-style.
     endpoint: String,
+    /// The `Host` of requests to it.
+    pub host: HeaderValue,
     region: String,
     signer: Arc<Signer>,
     client: Client<HttpsConnector<HttpConnector>, Body>,
@@ -56,7 +58,11 @@ impl Store {
             // twice, so only it may.
             .retry_canceled_requests(false)
             .build(connector);
-        Ok(Self { endpoint, region, signer, client })
+        let (scheme, host) = endpoint.split_once("://").unwrap_or_default();
+        let default_port = if scheme == "https" { ":443" } else { ":80" };
+        let host = host.strip_suffix(default_port).unwrap_or(host);
+        let host = host.to_ascii_lowercase().parse().map_err(io::Error::other)?;
+        Ok(Self { endpoint, host, region, signer, client })
     }
 
     pub fn exchange(&self) -> Exchange<'_> {
@@ -91,6 +97,7 @@ impl Exchange<'_> {
         if matches!(method, Method::PUT | Method::POST) {
             headers.insert(CONTENT_LENGTH, length.into());
         }
+        headers.insert(HOST, self.store.host.clone());
         let uri = format!("{}{}", self.store.endpoint, target.encoded());
         let mut request = Request::builder().method(method).uri(uri).body(body).map_err(invalid)?;
         *request.headers_mut() = headers;
@@ -101,6 +108,9 @@ impl Exchange<'_> {
             answer.map_err(|e| unavailable(format!("the store didn't answer: {e:?}")))?;
         *self.date.lock().unwrap() = answer.headers().get(DATE).cloned();
         let status = answer.status();
+        if status.is_informational() {
+            return Err(unavailable(format!("the store only answered {status}")));
+        }
         if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
             // A client that followed it would go around seal, with credentials that the store takes.
             return Err(unavailable(format!("the store redirected, {status}")));

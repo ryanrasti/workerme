@@ -215,7 +215,9 @@ async fn complete_multipart_upload(request: Request, store: &Exchange<'_>) -> An
     let malformed = |why| Error::new(StatusCode::BAD_REQUEST, "MalformedXML", why);
     let body = read_whole(body).await.map_err(invalid)?;
     let chosen = match Document::read(&body).map_err(malformed)? {
-        Document::CompleteMultipartUpload(complete) => unquoted(complete.parts),
+        Document::CompleteMultipartUpload(complete) => {
+            unquoted(complete.parts).map_err(malformed)?
+        }
         _ => return Err(malformed("expected a CompleteMultipartUpload".into())),
     };
     if chosen.is_empty() {
@@ -240,7 +242,7 @@ async fn complete_multipart_upload(request: Request, store: &Exchange<'_>) -> An
         let document = Document::read(page.body()).map_err(unavailable)?;
         let Document::ListPartsResult(page) = document else { return Err(unexpected()) };
         let before = uploaded.len();
-        uploaded.extend(unquoted(page.parts));
+        uploaded.extend(unquoted(page.parts).map_err(unavailable)?);
         if page.is_truncated != Some(true) {
             break;
         }
@@ -315,12 +317,19 @@ fn rewrite(
     Ok(Response::from_parts(head, full(document.write())))
 }
 
-/// With ETags that can be compared: their quotes are optional.
-fn unquoted(mut parts: Vec<Part>) -> Vec<Part> {
-    for part in &mut parts {
-        part.e_tag = part.e_tag.trim().trim_matches('"').to_owned();
-    }
-    parts
+/// Far longer than any, but 10,000 of them fit in memory.
+const MAX_ETAG: usize = 1024;
+
+/// What seal needs of them, with ETags that can be compared: their quotes are optional.
+fn unquoted(parts: Vec<Part>) -> Result<Vec<Part>, String> {
+    let unquoted = parts.into_iter().map(|part| {
+        if part.e_tag.len() > MAX_ETAG {
+            return Err(format!("the ETag of part {} is too long", part.part_number));
+        }
+        let e_tag = part.e_tag.trim().trim_matches('"').to_owned();
+        Ok(Part { e_tag, last_modified: None, ..part })
+    });
+    unquoted.collect()
 }
 
 /// Makes the headers of an object's those of its plaintext, and answers the status.

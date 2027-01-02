@@ -13,7 +13,7 @@ url=http://127.0.0.1:7220
 fail() { echo "FAIL: $*" >&2; exit 1; }
 region=us-east-1
 s3() { # The answer's status and `Date`. Its body goes to $body_to, if set.
-  curl --silent --output "${body_to:-/dev/null}" --write-out '%{http_code} %header{date}' \
+  curl --silent --max-time 30 --output "${body_to:-/dev/null}" --write-out '%{http_code} %header{date}' \
     --user client:client-secret --aws-sigv4 "aws:amz:$region:s3" "$@" || true
 }
 expect() { # <answer> <curl argument>...
@@ -40,6 +40,8 @@ expect "503 $date" --upload-file body "$url/bucket/503"
 expect "500 $date" --upload-file body "$url/bucket/500"
 # Following it would go around seal.
 expect "503 $date" --upload-file body "$url/bucket/307"
+
+expect "503 $date" "$url/bucket/101"
 
 # An early answer is passed on at once, and the rest of the upload isn't sent.
 expect "412 $date" --max-time 20 --upload-file body --header 'If-None-Match: *' "$url/bucket/412"
@@ -77,6 +79,9 @@ expect "503 $date" --max-time 20 --data "$complete" "$url/bucket/endless?$upload
 [[ $(grep -c 'GET /bucket/endless' store.log) == 10 ]] || fail "listed more than 10,000 parts"
 expect "503 $date" --max-time 20 --data "$complete" "$url/bucket/stuck?$upload"
 [[ $(grep -c 'GET /bucket/stuck' store.log) == 2 ]] || fail "listed the same parts again"
+
+# seal holds the ETags of all parts.
+expect "503 $date" --data "$complete" "$url/bucket/huge?$upload"
 
 # An empty object has no last byte.
 : > empty
@@ -167,6 +172,10 @@ PYTHON
 [[ $(s3 --user other:client-secret "$url/bucket/200") == 403* ]] || fail "took a wrong ID"
 [[ $(curl --silent --output /dev/null --write-out '%{http_code}' "$url/bucket/200") == 403 ]] ||
   fail "took an unsigned request"
+# As seal's own requests are, which someone may have seen.
+expect "403 " --header 'Host: 127.0.0.1:7120' "$url/bucket/200"
+huge=${complete/<ETag>e/<ETag>$(printf 'e%.0s' {1..2000})}
+expect "400 " --data "$huge" "$url/bucket/200?$upload"
 # One spelling of each URL, and one value for each parameter and header.
 expect "400 " "$url/bucket/a%2F200"
 expect "400 " "$url/bucket/%32%30%30"
