@@ -8,6 +8,8 @@
   caddy,
   callPackage,
   cloudflare-ddns,
+  busybox,
+  nftables,
   seal-image,
 }:
 
@@ -56,6 +58,14 @@ let
         ];
       };
     };
+  firewall-image = dockerTools.buildLayeredImage {
+    name = "workerme-firewall";
+    tag = "latest";
+    contents = [
+      busybox
+      nftables
+    ];
+  };
   # What the stock image has.
   ddns-image = dockerTools.buildLayeredImage {
     name = "favonia/cloudflare-ddns";
@@ -70,6 +80,7 @@ let
     seal-image
     workerd-image
     caddy-image
+    firewall-image
     ddns-image
   ];
   # Docker's disk with the images, so that no machine spends its time on loading them.
@@ -116,7 +127,10 @@ let
         fsType = "ext4";
         options = [ "barrier=0" ];
       };
-      environment.systemPackages = [ pkgs.rsync ];
+      environment.systemPackages = [
+        pkgs.nftables
+        pkgs.rsync
+      ];
       users.users.alice.extraGroups = [ "docker" ];
       systemd.services.example = {
         wantedBy = [ "multi-user.target" ];

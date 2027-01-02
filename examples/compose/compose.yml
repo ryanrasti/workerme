@@ -15,11 +15,46 @@ services:
       SEAL_LISTEN: 127.0.0.1:9000
     restart: unless-stopped
 
+  # Only the private network may reach PRIVATE_IP. By itself, Linux also lets in neighbours on other networks
+  # of the machine, who can send packets for that address. It loads the rules again every 5 seconds, as the
+  # machine's own firewall may flush them.
+  firewall:
+    build:
+      dockerfile_inline: |
+        FROM alpine:3.25
+        RUN apk add --no-cache nftables
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    command:
+      - sh
+      - -c
+      - |
+        trap 'nft delete table inet workerme; exit' TERM
+        while nft '
+          add table inet workerme
+          delete table inet workerme
+          table inet workerme {
+            chain input {
+              type filter hook input priority filter
+              iifname { "lo", "${PRIVATE_INTERFACE:-tailscale0}" } accept
+              ip daddr ${PRIVATE_IP} meta l4proto { tcp, udp } th dport { 443, 7000 } drop
+            }
+          }
+        '; do sleep 5 & wait; done
+    healthcheck:
+      test: nft list table inet workerme
+      start_period: 10s
+      start_interval: 1s
+    restart: unless-stopped
+
   # It stops when the machine's clock is 2 seconds off, so keep that set by NTP.
   workerd:
     image: cloudflare/workerd:1.20261227.1
     network_mode: host
-    depends_on: [seal]
+    depends_on:
+      firewall: { condition: service_healthy }
+      seal: { condition: service_started }
     # app/ is a wrangler project with "no_bundle": true. One in TypeScript or with npm packages needs
     # bundling first: with "main": "dist/index.js", and src/index.ts as the source, run this in it:
     #   npx wrangler deploy src/index.ts --dry-run --bundle --outdir dist
@@ -54,6 +89,8 @@ services:
         FROM caddy:2.11.9
         COPY --from=builder /usr/bin/caddy /usr/bin/caddy
     network_mode: host
+    depends_on:
+      firewall: { condition: service_healthy }
     environment: # Compose recreates Caddy when one of these changes, but not when the Caddyfile does.
       DOMAIN: ${DOMAIN:?}
       HTTPS_IP: ${HTTPS_IP:-${PRIVATE_IP}}

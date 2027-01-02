@@ -9,7 +9,7 @@ SETTINGS = {
     "SEAL_KEY_0": "07" * 32,
     "WORKERD_CLUSTER_KEY": "08" * 32,
 }
-SERVICES = ["workerme-caddy-1", "workerme-seal-1", "workerme-workerd-1"]
+SERVICES = ["workerme-caddy-1", "workerme-firewall-1", "workerme-seal-1", "workerme-workerd-1"]
 
 
 def alice(machine, command):
@@ -57,6 +57,20 @@ def listening(machine):
     """What listens other than on loopback, without what the machine has of its own."""
     lines = machine.succeed("ss -Hltnp").splitlines()
     return sorted({line.split()[3] for line in lines if re.search(r'"(seal|workerd|caddy|docker-proxy)"', line)})
+
+
+def reached_by_neighbour(machine, address):
+    """The ports that the store reaches at the machine's private address, which it sends to its public one."""
+    store.succeed(f"ip route replace {address} via {lan_address(machine)}")
+    [ports] = reached(store, [address], 80, 443, 2019, 7000, 8080, 9000)
+    return ports
+
+
+def answers_quic(machine, address):
+    """Whether Caddy answers the machine over UDP, to a packet of an unknown version."""
+    packet = "printf '\\xc0\\x0a\\x0a\\x0a\\x0a\\x08AAAAAAAA\\x08BBBBBBBB%01200d' 0 > /tmp/packet"
+    send = f"exec 3<>/dev/udp/{address}/443; cat /tmp/packet >&3; timeout 2 head -c 1 <&3 | wc -c"
+    return machine.succeed(f"bash -c \"{packet}; {send}\"").strip() == "1"
 
 
 def start(*machines):
@@ -113,15 +127,17 @@ def first():
     with subtest("only the tailnet reaches the app, and only this machine seal"):
         expected = ["100.64.0.1:443", "100.64.0.1:7000", "127.0.0.1:8080", "127.0.0.1:9000"]
         assert listening(one) == expected, listening(one)
-        two.succeed("curl -sS -m 3 http://100.64.0.1:7000/ready")
-        for port in (8080, 9000):
-            two.fail(f"curl -sS -m 3 http://100.64.0.1:{port}")
-        # A neighbour that knows the private address. Without a firewall, Linux lets it in.
-        store.succeed(f"ip route add 100.64.0.1 via {lan_address(one)}")
-        lan, neighbour = reached(store, [lan_address(one), "100.64.0.1"], 80, 443, 2019, 7000, 8080, 9000)
-        assert lan == []
-        print("NEIGHBOUR reached", neighbour)
-        assert not {2019, 8080, 9000} & set(neighbour)
+        ports = (80, 443, 2019, 7000, 8080, 9000)
+        assert reached(two, ["100.64.0.1"], *ports) == [[443, 7000]]
+        assert answers_quic(two, "100.64.0.1")
+        assert reached(store, [lan_address(one)], *ports) == [[]]
+        assert reached_by_neighbour(one, "100.64.0.1") == []
+        assert not answers_quic(store, "100.64.0.1")
+
+    with subtest("the firewall comes back after another program flushes it"):
+        one.succeed("nft flush ruleset")
+        one.succeed("timeout 10 sh -c 'until nft list table inet workerme; do sleep 0.1; done'")
+        assert reached_by_neighbour(one, "100.64.0.1") == []
 
 
 def second():
@@ -205,6 +221,7 @@ def variants():
         deploy(one)
         assert one.succeed(f"curl -sSf {LOCAL}") == "secret 2"
         assert f"{lan_address(one)}:7000" in listening(one), listening(one)
+        assert reached(store, [lan_address(one)], 443, 7000) == [[443, 7000]]
 
     with subtest("the public variant"):
         configure(one, "HTTPS_IP=0.0.0.0", "COMPOSE_PROFILES=public")
@@ -214,12 +231,18 @@ def variants():
         wait(store, f"host example.com | grep -F {lan_address(one)}")
         visits(store, https(), "Hello again!")
         assert reached(store, [lan_address(one)], 80, 443, 2019, 7000, 8080, 9000) == [[443]]
+        assert reached_by_neighbour(one, "100.64.0.1") == []
 
     with subtest("secrets"):
         assert "SEAL_KEY_0=" + "07" * 32 in environment(one, "seal")
         ours = environment(one, "workerd")
         assert "WORKERD_CLUSTER_KEY=" in ours
         assert "07" * 32 not in ours and "cloudflare-token-0123456789abcdef0123456" not in ours, ours
+
+    with subtest("stopped, it leaves no firewall"):
+        one.succeed("nft list table inet workerme")
+        alice(one, "docker compose down")
+        one.fail("nft list table inet workerme")
 
 
 def reboot():
@@ -239,6 +262,7 @@ def reboot():
         assert visits(two, LOCAL) == count + 1
         assert visits(one, LOCAL) == count + 2
         assert visits(one, at("100.64.0.2")) == count + 3
+        assert [reached_by_neighbour(machine, f"100.64.0.{n}") for n, machine in ((1, one), (2, two))] == [[], []]
         check_store()
 
 
