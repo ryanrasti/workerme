@@ -1,4 +1,4 @@
-# What the machines have: Tailscale, SSH, and the store as their internet.
+# What the machines of both examples have: Tailscale, SSH, and the store as their internet.
 {
   lib,
   nodes,

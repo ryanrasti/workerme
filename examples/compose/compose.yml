@@ -1,0 +1,103 @@
+# Every program that listens uses the machine's own network, so its firewall applies to them. One whose
+# address isn't there yet stops, and Docker starts it again.
+name: workerme
+
+services:
+  seal:
+    image: ghcr.io/ryanrasti/workerme/seal:0.1.0
+    network_mode: host
+    env_file: .env
+    ulimits: &limits
+      nofile: 524288 # Out of file descriptors, workerd hangs.
+      core: 1 # Not 0, with which systemd-coredump still logs the environment, and so the keys.
+    restart: unless-stopped
+
+  # It stops when the machine's clock is 2 seconds off, so keep that set by NTP.
+  workerd:
+    image: cloudflare/workerd:1.20261227.1
+    network_mode: host
+    depends_on: # With this, workerd stops before seal does, through which it hands over its Durable Objects.
+      seal: { condition: service_started, restart: true }
+    # app/ is a wrangler project with "no_bundle": true. One in TypeScript or with npm packages needs
+    # bundling first: with "main": "dist/index.js", and src/index.ts as the source, run this in it:
+    #   npx wrangler deploy src/index.ts --dry-run --bundle --outdir dist
+    # For a folder with a config.capnp instead, whose disk is `do-storage`, set SERVE to:
+    #   config.capnp --directory-path=do-storage=/data
+    entrypoint: /usr/local/bin/workerd
+    command: >
+      serve ${SERVE:-. --data-dir=/data} --experimental --socket-addr=http=127.0.0.1:8080
+      --cluster-addr=${PRIVATE_IP:?deploy.sh adds it to .env}:7000
+    env_file: .env
+    environment:
+      # seal, which encrypts. workerd reads the first of these two. Without them it uses the store itself,
+      # as .env has it, and nothing is encrypted.
+      AWS_ENDPOINT_URL_S3: http://127.0.0.1:9000
+      AWS_ENDPOINT_URL: http://127.0.0.1:9000
+      # These aren't for workerd. Nor is any later key of seal: add it here, as empty.
+      SEAL_KEY_0: ""
+      SEAL_KEY_1: ""
+      CLOUDFLARE_DNS_API_TOKEN: ""
+    working_dir: /app
+    volumes: ["./app:/app:ro", "data:/data"]
+    ulimits: *limits
+    stop_grace_period: 30s # It hands its Durable Objects to the other machines.
+    restart: unless-stopped
+
+  # HTTPS for your domain. Its name becomes public, in the logs of certificates. The certificate takes no
+  # connections from outside: Caddy proves through Cloudflare's DNS that the domain is yours, for which it
+  # needs a plugin.
+  caddy:
+    image: workerme-caddy:2.11.9-0.2.4 # Change it with the versions below, or no machine builds them.
+    pull_policy: never
+    build:
+      dockerfile_inline: |
+        FROM caddy:2.11.9-builder AS builder
+        RUN xcaddy build --with github.com/caddy-dns/cloudflare@v0.2.4
+        FROM caddy:2.11.9
+        COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    environment:
+      DOMAIN: ${DOMAIN:?}
+      HTTPS_IP: ${HTTPS_IP:-${PRIVATE_IP}}
+      CLOUDFLARE_DNS_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
+    configs: [{ source: Caddyfile, target: /etc/caddy/Caddyfile }]
+    volumes: ["caddy:/data"]
+    restart: unless-stopped
+
+  # Keeps an A record of the domain at this machine's private address, or at its public one. The record has
+  # PRIVATE_IP as its comment: each machine changes only its own, beside those of the others.
+  cloudflare-ddns:
+    image: favonia/cloudflare-ddns:1.18.0
+    user: "65529:65529" # Its own is often that of a person, who could then read the token.
+    environment:
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
+      DOMAINS: ${DOMAIN}
+      PROXIED: "false" # Or Cloudflare would decrypt the traffic.
+      IP4_PROVIDER: ${IP4_PROVIDER:-static:${PRIVATE_IP}}
+      IP6_PROVIDER: none
+      RECORD_COMMENT: ${PRIVATE_IP}
+      MANAGED_RECORDS_COMMENT_REGEX: ^${PRIVATE_IP}$$
+    restart: unless-stopped
+
+configs:
+  Caddyfile: # After a change, on each machine: docker compose up -d --force-recreate caddy
+    content: |
+      {
+        admin off
+        auto_https disable_redirects # Only port 443.
+      }
+      {$$DOMAIN} {
+        bind {$$HTTPS_IP}
+        tls {
+          dns cloudflare {env.CLOUDFLARE_DNS_API_TOKEN}
+        }
+        reverse_proxy 127.0.0.1:8080 {
+          lb_try_duration 15s # Requests wait while workerd restarts.
+        }
+      }
+
+volumes:
+  data:
+  caddy:

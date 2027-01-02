@@ -53,8 +53,8 @@ in
       type = types.bool;
       default = false;
       description = ''
-        Keeps the A records of the domain and `*.<domain>` at this machine's address, beside those of the
-        other machines. Without this, add them yourself, as "DNS only", with each machine's address. A
+        Keeps A records of the domain and `host` at this machine's address, beside those of the other
+        machines. Without this, add them yourself, as "DNS only", with each machine's address. A
         machine that leaves for good keeps its records: delete those with its name as the comment.
       '';
     };
@@ -123,12 +123,12 @@ in
       };
     };
 
-    # Points the domain, and every name in it, at each machine.
+    # Points the domain and the app's name at each machine.
     services.cloudflare-ddns = lib.mkIf cfg.ddns {
       enable = true;
-      domains = [
+      domains = lib.unique [
         domain
-        "*.${domain}"
+        host
       ];
       provider.ipv4 = mkDefault (
         if cfg.public then "cloudflare.trace" else "local.iface:${workerd.clusterInterface}"

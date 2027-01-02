@@ -39,6 +39,7 @@ let
       private = config.networking.firewall.interfaces.tailscale0.allowedTCPPorts;
       updater =
         if services ? cloudflare-ddns then config.services.cloudflare-ddns.provider.ipv4 else null;
+      records = config.services.cloudflare-ddns.domains;
       token = services.cloudflare-env.requiredBy;
       hosts = builtins.attrNames config.services.caddy.virtualHosts;
     };
@@ -50,11 +51,13 @@ let
       7000
     ];
     updater = null;
+    records = [ ];
     token = [ certificate ];
     hosts = [ "example.com" ];
   };
   updated = default // {
     updater = "local.iface:tailscale0";
+    records = [ "example.com" ];
     token = [
       certificate
       "cloudflare-ddns.service"
@@ -81,4 +84,12 @@ assert
       "example.com"
     ];
   };
+assert
+  (facts {
+    ddns = true;
+    host = "app.example.com";
+  }).records == [
+    "example.com"
+    "app.example.com"
+  ];
 runCommand "example-nixos-options" { } "touch $out"

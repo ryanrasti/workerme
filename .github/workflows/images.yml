@@ -1,0 +1,47 @@
+# Publishes the Docker image of seal, for x86-64 and arm64, as ghcr.io/<owner>/workerme/seal:<version>, when a
+# tag like v1.2.3 is pushed. The version is that in crates/seal/Cargo.toml and examples/compose/compose.yml.
+# GitHub keeps a new image private until you make it public, once, in its package settings.
+name: image
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/seal:${{ github.ref_name }}
+
+jobs:
+  # Each on a machine of its own architecture, where building seal runs its unit tests.
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - if: matrix.arch == 'amd64'
+        run: nix build --no-link --print-build-logs .#checks.x86_64-linux.{s3-suite,s3-tamper,s3-answers}
+      - run: nix build --print-build-logs .#seal-image
+      - run: |
+          built=$(docker load --quiet --input result | sed 's/^Loaded image: //')
+          [ "v${built##*:}" = "$GITHUB_REF_NAME" ] || { echo "The tag isn't seal's version, ${built##*:}"; exit 1; }
+          docker tag "$built" "${IMAGE/:v/:}-${{ matrix.arch }}"
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "${{ github.token }}"
+          docker push "${IMAGE/:v/:}-${{ matrix.arch }}"
+
+  # One name for both.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: { packages: write }
+    steps:
+      - run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "${{ github.token }}"
+          image=${IMAGE/:v/:}
+          docker buildx imagetools create --tag "$image" "$image-amd64" "$image-arm64"

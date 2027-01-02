@@ -29,7 +29,7 @@ def records(machine):
 
 
 def names(*addresses):
-    return {(name, address) for name in ("example.com", "*.example.com") for address in addresses}
+    return {(name, address) for name in ("example.com", HOST) for address in addresses}
 
 
 def update_records(machine, *addresses):
