@@ -1,10 +1,10 @@
 # examples/nixos on two machines of a tailnet, deployed to from the store. One becomes public for a while.
 {
+  callPackage,
   coreutils,
   lib,
   nixos-rebuild-ng,
   runCommand,
-  testers,
   nixosModules,
 }:
 
@@ -18,19 +18,23 @@ let
   app = app: { configuration.services.workerme.app = lib.mkForce app; };
   versions = {
     updated = app (edit "s/Hello!/Hello again!/");
-    broken = app (edit ''1a throw new Error("broken");'');
-    failing = app (edit "s/return new Response/throw new Error/");
     capnp = app ./capnp;
     unrelated.configuration.environment.etc.unrelated.text = "";
   };
+  # These don't get to `public`.
+  badVersions = {
+    broken = app (edit ''1a throw new Error("broken");'');
+    failing = app (edit "s/return new Response/throw new Error/");
+  };
 
-  machine = {
+  machine = versions: {
     imports = [
       ./machine.nix
       nixosModules.default
       ../../examples/nixos/configuration.nix
     ];
     virtualisation.memorySize = 1536;
+    systemd.services."acme-order-renew-example.com".environment.CLOUDFLARE_POLLING_INTERVAL = "1";
     virtualisation.writableStore = true;
     nix.settings.substituters = lib.mkForce [ ];
     nix.settings.extra-sandbox-paths = [ "${coreutils}" ]; # For `flake`.
@@ -38,9 +42,7 @@ let
     users.users.alice.password = "alice";
     services.openssh.settings.PermitRootLogin = "no";
     services.workerme.app = lib.mkOverride 90 ../../examples/hello;
-    specialisation = versions // {
-      public.configuration.services.workerme.public = true;
-    };
+    specialisation = versions;
   };
 
   noContext = path: builtins.unsafeDiscardStringContext "${path}";
@@ -64,7 +66,7 @@ let
         let
           system = nodes.${name}.specialisation.${version}.configuration;
         in
-        ''
+        lib.optionalString (nodes.${name}.specialisation ? ${version}) ''
           nixosConfigurations.${name}.config = {
             services.workerd.url = "${system.services.workerd.url}";
             system.build.toplevel = ${link "nixos-system-${name}-${version}" system.system.build.toplevel};
@@ -74,36 +76,45 @@ let
     in
     builtins.toFile "flake.nix" "{ outputs = _: { ${machine "private"} ${machine "public"} }; }";
 in
-testers.runNixOSTest {
-  name = "example-nixos";
-  nodes = {
-    store =
-      { nodes, pkgs, ... }:
-      {
-        imports = [ ./store.nix ];
-        virtualisation.memorySize = 2048;
-        nix.settings.substituters = lib.mkForce [ ];
-        nix.settings.extra-sandbox-paths = [ "${coreutils}" ]; # For `flake`.
-        nix.settings.experimental-features = [
-          "nix-command"
-          "flakes"
-        ];
-        environment.systemPackages = [
-          pkgs.expect
-          nixos-rebuild-ng
-        ];
-        environment.etc = lib.mapAttrs' (version: _: {
-          name = "flakes/${version}/flake.nix";
-          value.source = flake nodes version;
-        }) versions;
-        programs.ssh.extraConfig = "User alice";
-      };
-    private = machine;
-    public = machine;
-  };
-  testScript = ''
-    EXAMPLES = "${../../examples}"
-    ${builtins.readFile ./common.py}
-    ${builtins.readFile ./nixos.py}
-  '';
-}
+callPackage ./scenarios.nix { }
+  [
+    "network"
+    "services"
+    "update"
+    "broken"
+    "versions"
+    "reboot"
+  ]
+  {
+    name = "example-nixos";
+    nodes = {
+      store =
+        { nodes, pkgs, ... }:
+        {
+          imports = [ ./store.nix ];
+          virtualisation.memorySize = 2048;
+          nix.settings.substituters = lib.mkForce [ ];
+          nix.settings.extra-sandbox-paths = [ "${coreutils}" ]; # For `flake`.
+          nix.settings.experimental-features = [
+            "nix-command"
+            "flakes"
+          ];
+          environment.systemPackages = [
+            pkgs.expect
+            nixos-rebuild-ng
+          ];
+          environment.etc = lib.mapAttrs' (version: _: {
+            name = "flakes/${version}/flake.nix";
+            value.source = flake nodes version;
+          }) (versions // badVersions);
+          programs.ssh.extraConfig = "User alice";
+        };
+      private = machine (versions // badVersions);
+      public = machine (versions // { public.configuration.services.workerme.public = true; });
+    };
+    testScript = ''
+      EXAMPLES = "${../../examples}"
+      ${builtins.readFile ./common.py}
+      ${builtins.readFile ./nixos.py}
+    '';
+  }
