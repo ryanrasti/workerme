@@ -1,7 +1,7 @@
 """A store whose answer depends on the object's name, for answers.sh. usage: store.py <port>"""
 
-import select
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
@@ -9,9 +9,9 @@ from urllib.parse import parse_qs
 PARTS = 1000  # In each page of a list.
 
 
-def part(number):
+def part(number, etag="e"):
     checksum = "<ChecksumCRC32>AAAAAA==</ChecksumCRC32>"
-    return f"<Part><PartNumber>{number}</PartNumber><ETag>e</ETag><Size>68</Size>{checksum}</Part>"
+    return f"<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag><Size>68</Size>{checksum}</Part>"
 
 
 class Store(BaseHTTPRequestHandler):
@@ -51,18 +51,38 @@ class Store(BaseHTTPRequestHandler):
             return
         if name == "failed":  # As S3 can, after it began to answer.
             return self.send(200, b"<Error><Code>InternalError</Code></Error>")
+        if name == "planted":  # An upload ID that only some readers of XML would take.
+            planted = f"<!--<UploadId>planted.{'07' * 16}</UploadId>-->"
+            tag = "InitiateMultipartUploadResult"
+            xml = f"\ufeff<{tag}>{planted}<UploadId>x</UploadId></{tag}>"
+            return self.send(200, xml.encode())
+        if name == "101":
+            self.send_response(101)
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", "other")
+            return self.end_headers()
+        if name == "hop":
+            self.send_response(404)
+            self.send_header("Connection", "X-Listed")
+            for header in ("X-Listed", "Upgrade", "Trailer", "Proxy-Authenticate"):
+                self.send_header(header, "hop")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if name == "form":
             self.rfile.read(int(self.headers["Content-Length"]))
             is_form = self.headers["Content-Type"] == "multipart/form-data; boundary=b"
             return self.send(200 if is_form else 400)
-        if name == "412":  # Answers before the body, which it never reads, and waits for seal to leave.
+        if name == "412":  # Answers before it reads the body, of which it must not get all.
             self.send(412)
-            # If it closed first, seal's next write could fail before seal had read the answer.
-            seal = select.poll()
-            seal.register(self.connection, select.POLLRDHUP)
-            seal.poll()
+            time.sleep(0.5)  # For seal to read that.
             self.close_connection = True
-            return self.log_message("seal left an upload")
+            left = int(self.headers["Content-Length"])
+            try:
+                while data := self.rfile.read1():
+                    left -= len(data)
+            except ConnectionResetError:
+                pass
+            return self.log_message("seal left an upload" if left else "got all of an upload")
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.send(int(name))
 
@@ -90,7 +110,8 @@ class Store(BaseHTTPRequestHandler):
             else:
                 following = None
             if following is None:
-                answer = f"<IsTruncated>false</IsTruncated>{part(1)}"
+                etag = "e" * 2000 if name == "huge" else "e"
+                answer = f"<IsTruncated>false</IsTruncated><NextPartNumberMarker/>{part(1, etag)}"
             else:
                 parts = "".join(part(marker + i + 1) for i in range(PARTS))
                 marker = f"<NextPartNumberMarker>{following}</NextPartNumberMarker>"
@@ -101,6 +122,9 @@ class Store(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("ETag", '"e"')
         self.send_header("x-amz-checksum-crc32", "AAAAAA==")
+        if b"<ListPartsResult" in body:  # What seal writes isn't in this.
+            self.send_header("Content-Type", "application/xml; charset=utf-7")
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body) if self.command != "PUT" else 0))
         self.end_headers()
         if self.command in ("GET", "POST"):

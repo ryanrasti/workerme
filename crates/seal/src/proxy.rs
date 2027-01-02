@@ -1,5 +1,4 @@
-//! What seal does to each S3 operation. `s3s` checks signatures and parses requests, `s3s_aws` makes the
-//! store's; README.md lists the operations. Those not here are refused.
+//! What seal does for each S3 operation. README.md lists them.
 
 use std::io;
 use std::ops;
@@ -7,93 +6,123 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, future, stream};
-use s3s::dto::*;
-use s3s::{S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::io::StreamReader;
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::Frame;
+use hyper::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH,
+    RANGE,
+};
+use hyper::http::response;
+use hyper::{HeaderMap, Method, Response, StatusCode};
 
+use crate::access::Operation;
+use crate::body::{Body, Outgoing, full, read, read_whole, reader};
+use crate::error::{Error, corrupt, invalid, unavailable};
 use crate::object::{self, BLOCK, Keys, MAX_PART, Opener, STORED_BLOCK, Sealer, UploadId};
+use crate::request::{Range, Target};
+use crate::store::{Exchange, whole};
+use crate::xml::{Document, Part, Upload};
 
 pub struct Proxy {
     pub keys: Arc<Keys>,
-    pub store: s3s_aws::Proxy,
 }
 
-type Reply<T> = S3Result<S3Response<T>>;
+/// A client's request, checked.
+pub struct Request {
+    pub operation: Operation,
+    pub target: Target,
+    /// Those to pass on.
+    pub headers: HeaderMap,
+    pub range: Option<Range>,
+    pub size: Option<u64>,
+    /// Ends in an error if it isn't what was signed.
+    pub body: Body,
+}
 
-#[async_trait::async_trait]
-impl S3 for Proxy {
-    async fn put_object(&self, mut req: S3Request<PutObjectInput>) -> Reply<PutObjectOutput> {
-        let size = size(req.input.content_length)?;
-        let name = req.input.key.clone();
-        let sealer = Sealer::for_put(&self.keys, &name, size).map_err(invalid)?;
-        req.input.content_length = Some(stored_size(size)?);
-        upload(sealer, size, req.input.body.take(), async |sealed| {
-            req.input.body = Some(sealed);
-            self.store.put_object(req).await
-        })
-        .await
+type Answer = Result<Response<Body>, Error>;
+
+impl Proxy {
+    pub async fn answer(&self, request: Request, store: &Exchange<'_>) -> Answer {
+        use Operation::*;
+        match request.operation {
+            PutObject => self.put_object(request, store).await,
+            UploadPart => self.upload_part(request, store).await,
+            GetObject => self.get_object(request, store).await,
+            HeadObject => head_object(request, store).await,
+            ListObjectsV2 => list_objects(request, store).await,
+            CreateMultipartUpload => create_multipart_upload(request, store).await,
+            ListParts => list_parts(request, store).await,
+            CompleteMultipartUpload => complete_multipart_upload(request, store).await,
+            AbortMultipartUpload => {
+                let Request { mut target, headers, .. } = request;
+                target.set("uploadId", upload_id(&target)?.store_id());
+                pass(Method::DELETE, &target, headers, store).await
+            }
+            DeleteObject | DeleteBucket => {
+                pass(Method::DELETE, &request.target, request.headers, store).await
+            }
+            HeadBucket => pass(Method::HEAD, &request.target, request.headers, store).await,
+            CreateBucket => pass(Method::PUT, &request.target, request.headers, store).await,
+        }
     }
 
-    async fn upload_part(&self, mut req: S3Request<UploadPartInput>) -> Reply<UploadPartOutput> {
-        let size = size(req.input.content_length)?;
-        let name = req.input.key.clone();
-        let id = upload_id(&req.input.upload_id)?;
-        let part = u16::try_from(req.input.part_number).map_err(invalid)?;
+    async fn put_object(&self, request: Request, store: &Exchange<'_>) -> Answer {
+        let Request { target, headers, body, .. } = request;
+        let size = size(request.size)?;
+        let sealer = Sealer::for_put(&self.keys, &target.name, size).map_err(invalid)?;
+        upload(sealer, size, body, &target, headers, store).await
+    }
+
+    async fn upload_part(&self, request: Request, store: &Exchange<'_>) -> Answer {
+        let Request { mut target, headers, body, .. } = request;
+        let size = size(request.size)?;
+        let name = target.name.clone();
+        let id = upload_id(&target)?;
+        let part = target.get("partNumber").and_then(|part| part.parse().ok());
+        let part = part.ok_or_else(|| invalid("no partNumber, or not a number"))?;
         let sealer = Sealer::for_part(&self.keys, &name, &id, part, size).map_err(invalid)?;
-        req.input.content_length = Some(stored_size(size)?);
-        req.input.upload_id = id.store_id().to_owned();
-        upload(sealer, size, req.input.body.take(), async |sealed| {
-            req.input.body = Some(sealed);
-            self.store.upload_part(req).await
-        })
-        .await
+        target.set("uploadId", id.store_id());
+        upload(sealer, size, body, &target, headers, store).await
     }
 
-    async fn get_object(&self, mut req: S3Request<GetObjectInput>) -> Reply<GetObjectOutput> {
-        let (bucket, name) = (req.input.bucket.clone(), req.input.key.clone());
-        let range = req.input.range.take();
+    async fn get_object(&self, request: Request, store: &Exchange<'_>) -> Answer {
+        let Request { target, mut headers, range, .. } = request;
 
         // The first block is always needed. For a range, a second request gets the others. One request
         // could do for a range that starts in the first block, and save a round trip, but that isn't
         // worth another case here.
         if range.is_some() {
-            req.input.range = Some(Range::Int { first: 0, last: Some(STORED_BLOCK - 1) });
+            headers.insert(RANGE, bytes(0..STORED_BLOCK));
         }
-        let mut answer = self.store.get_object(req).await?;
-        let output = &mut answer.output;
-        let stored = match &output.content_range {
-            Some(range) => range.rsplit_once('/').and_then(|(_, size)| size.parse().ok()),
-            None => output.content_length.and_then(|size| size.try_into().ok()),
-        };
-        let stored: u64 = stored.ok_or_else(|| unavailable("the store sent no size"))?;
-        let mut body = reader(output.body.take());
+        let answer = store.send(Method::GET, &target, headers, Outgoing::empty()).await?;
+        if !answer.status().is_success() {
+            return Ok(plain(whole(false, answer).await?));
+        }
+        let (mut head, body) = answer.into_parts();
+        let stored = stored(&head.headers)?;
+        let mut body = reader(body.map_err(io::Error::other));
         let first = read(&mut body, stored.min(STORED_BLOCK)).await.map_err(unavailable)?;
-        let (opener, first) = Opener::first(&self.keys, &name, stored, &first).map_err(corrupt)?;
+        let (opener, first) =
+            Opener::first(&self.keys, &target.name, stored, &first).map_err(corrupt)?;
 
         let size = opener.size();
-        let wanted = range.map_or(Ok(0..size), |range| wanted(range, size))?;
-        output.content_length = Some(length(wanted.end - wanted.start)?);
-        output.content_range =
-            range.map(|_| format!("bytes {}-{}/{size}", wanted.start, wanted.end - 1));
+        let wanted = range.map_or(Ok(0..size), |range| range.of(size))?;
+        head.status = describe(&mut head.headers, range.map(|_| &wanted), size);
 
         let next = (wanted.start / BLOCK).max(1);
         if range.is_some() && next * BLOCK < wanted.end {
-            let last = wanted.end.div_ceil(BLOCK).saturating_mul(STORED_BLOCK).min(stored) - 1;
-            let input = GetObjectInput {
-                bucket,
-                key: name,
-                // Of the same version.
-                if_match: Some(ETagCondition::ETag(
-                    output.e_tag.clone().ok_or_else(|| unavailable("the store sent no ETag"))?,
-                )),
-                range: Some(Range::Int { first: next * STORED_BLOCK, last: Some(last) }),
-                ..Default::default()
-            };
-            let rest = self.store.get_object(request(input)).await.map_err(unavailable)?;
-            body = reader(rest.output.body);
+            let last = wanted.end.div_ceil(BLOCK).saturating_mul(STORED_BLOCK).min(stored);
+            let etag = head.headers.get(ETAG);
+            let etag = etag.ok_or_else(|| unavailable("the store sent no ETag"))?;
+            let mut headers = HeaderMap::new();
+            // Of the same version.
+            headers.insert(IF_MATCH, etag.clone());
+            headers.insert(RANGE, bytes(next * STORED_BLOCK..last));
+            let rest = store.send(Method::GET, &target, headers, Outgoing::empty()).await?;
+            if rest.status() != StatusCode::PARTIAL_CONTENT {
+                return Err(unavailable(format!("the store answered a range {}", rest.status())));
+            }
+            body = reader(rest.into_body().map_err(io::Error::other));
         }
 
         // The wanted part of a block.
@@ -121,279 +150,246 @@ impl S3 for Proxy {
         });
         let rest = rest.inspect_err(|e| eprintln!("GET: {e}"));
         let blocks = stream::once(future::ready(Ok::<_, io::Error>(first))).chain(rest);
-        output.body = Some(StreamingBlob::wrap(blocks));
-        Ok(answer)
-    }
-
-    async fn head_object(&self, mut req: S3Request<HeadObjectInput>) -> Reply<HeadObjectOutput> {
-        let range = req.input.range.take();
-        let mut answer = self.store.head_object(req).await?;
-        let output = &mut answer.output;
-        plain_size(&mut output.content_length)?;
-        if let (Some(range), Some(size)) = (range, output.content_length) {
-            let wanted = wanted(range, size as u64)?;
-            output.content_length = Some(length(wanted.end - wanted.start)?);
-            output.content_range =
-                Some(format!("bytes {}-{}/{size}", wanted.start, wanted.end - 1));
-        }
-        Ok(answer)
-    }
-
-    async fn list_objects_v2(
-        &self,
-        req: S3Request<ListObjectsV2Input>,
-    ) -> Reply<ListObjectsV2Output> {
-        let mut answer = self.store.list_objects_v2(req).await?;
-        for object in answer.output.contents.iter_mut().flatten() {
-            plain_size(&mut object.size)?;
-        }
-        Ok(answer)
-    }
-
-    async fn create_multipart_upload(
-        &self,
-        req: S3Request<CreateMultipartUploadInput>,
-    ) -> Reply<CreateMultipartUploadOutput> {
-        let mut answer = self.store.create_multipart_upload(req).await?;
-        let id = answer.output.upload_id.take();
-        let id = id.ok_or_else(|| unavailable("the store sent no upload ID"))?;
-        answer.output.upload_id = Some(UploadId::new(&id).to_string());
-        Ok(answer)
-    }
-
-    async fn list_parts(&self, mut req: S3Request<ListPartsInput>) -> Reply<ListPartsOutput> {
-        let id = req.input.upload_id.clone();
-        req.input.upload_id = upload_id(&id)?.store_id().to_owned();
-        let mut answer = self.store.list_parts(req).await?;
-        answer.output.upload_id = Some(id);
-        for part in answer.output.parts.iter_mut().flatten() {
-            plain_size(&mut part.size)?;
-            // Without the store's checksums, which are of the ciphertext.
-            *part = Part {
-                e_tag: part.e_tag.take(),
-                last_modified: part.last_modified.take(),
-                part_number: part.part_number,
-                size: part.size,
-                ..Default::default()
-            };
-        }
-        Ok(answer)
-    }
-
-    /// Checks the parts, as a wrong one would leave an object that can't be read.
-    async fn complete_multipart_upload(
-        &self,
-        mut req: S3Request<CompleteMultipartUploadInput>,
-    ) -> Reply<CompleteMultipartUploadOutput> {
-        let input = &mut req.input;
-        input.upload_id = upload_id(&input.upload_id)?.store_id().to_owned();
-        let chosen = input.multipart_upload.as_mut().and_then(|upload| upload.parts.as_mut());
-        let chosen = chosen.filter(|parts| !parts.is_empty());
-        let chosen = chosen.ok_or_else(|| s3_error!(MalformedXML))?;
-        for part in chosen.iter_mut() {
-            // Without the client's checksums, which are of the plaintext.
-            *part = CompletedPart {
-                e_tag: part.e_tag.take(),
-                part_number: part.part_number,
-                ..Default::default()
-            };
-        }
-        if !chosen.iter().zip(1..).all(|(part, i)| part.part_number == Some(i)) {
-            let why = "parts must be numbered from 1, in order and without gaps";
-            return Err(s3_error!(InvalidPartOrder, "{why}"));
-        }
-
-        let mut uploaded = Vec::new();
-        let mut list = ListPartsInput {
-            bucket: input.bucket.clone(),
-            key: input.key.clone(),
-            upload_id: input.upload_id.clone(),
-            ..Default::default()
-        };
-        loop {
-            let page = match self.store.list_parts(request(list.clone())).await {
-                Ok(page) => page.output,
-                Err(e) if *e.code() == S3ErrorCode::NoSuchUpload => break,
-                Err(e) => return Err(e),
-            };
-            let before = uploaded.len();
-            uploaded.extend(page.parts.into_iter().flatten());
-            if page.is_truncated != Some(true) {
-                break;
-            }
-            let next = page.next_part_number_marker;
-            let is_further = uploaded.len() > before && next > list.part_number_marker;
-            if !is_further || uploaded.len() >= MAX_PART.into() {
-                return Err(unavailable("the store's list of parts doesn't end"));
-            }
-            list.part_number_marker = next;
-        }
-
-        // If the store doesn't list them all, it can't complete the upload, unless it already has: S3
-        // answers a repeated request like the first. Either way, the answer is the store's.
-        let listed = |part: &CompletedPart| {
-            uploaded.iter().find(|p| p.part_number == part.part_number && p.e_tag == part.e_tag)
-        };
-        if let Some(parts) = chosen.iter().map(listed).collect::<Option<Vec<_>>>() {
-            let mut sizes = Vec::new();
-            for part in parts {
-                let mut size = part.size;
-                plain_size(&mut size)?;
-                sizes.push(size.ok_or_else(|| unavailable("a part without a size"))? as u64);
-            }
-            object::check_parts(&sizes).map_err(invalid)?;
-        }
-        let mut answer = self.store.complete_multipart_upload(req).await?;
-        let output = answer.output;
-        // Without the store's checksums, which are of the ciphertext.
-        answer.output = CompleteMultipartUploadOutput {
-            bucket: output.bucket,
-            bucket_key_enabled: output.bucket_key_enabled,
-            e_tag: output.e_tag,
-            expiration: output.expiration,
-            key: output.key,
-            location: output.location,
-            request_charged: output.request_charged,
-            ssekms_key_id: output.ssekms_key_id,
-            server_side_encryption: output.server_side_encryption,
-            version_id: output.version_id,
-            ..Default::default()
-        };
-        Ok(answer)
-    }
-
-    async fn abort_multipart_upload(
-        &self,
-        mut req: S3Request<AbortMultipartUploadInput>,
-    ) -> Reply<AbortMultipartUploadOutput> {
-        req.input.upload_id = upload_id(&req.input.upload_id)?.store_id().to_owned();
-        self.store.abort_multipart_upload(req).await
-    }
-
-    async fn delete_object(&self, req: S3Request<DeleteObjectInput>) -> Reply<DeleteObjectOutput> {
-        self.store.delete_object(req).await
-    }
-
-    async fn create_bucket(&self, req: S3Request<CreateBucketInput>) -> Reply<CreateBucketOutput> {
-        self.store.create_bucket(req).await
-    }
-
-    async fn delete_bucket(&self, req: S3Request<DeleteBucketInput>) -> Reply<DeleteBucketOutput> {
-        self.store.delete_bucket(req).await
-    }
-
-    async fn head_bucket(&self, req: S3Request<HeadBucketInput>) -> Reply<HeadBucketOutput> {
-        self.store.head_bucket(req).await
+        let body = StreamBody::new(blocks.map_ok(Frame::data)).boxed_unsync();
+        Ok(Response::from_parts(head, body))
     }
 }
 
-/// Seals a client's body while `send` sends it to the store. If the store answers early, as it may with a
-/// 412, the rest isn't needed. If the body is bad, the store never gets the last block, so it keeps nothing.
-///
-/// Not a stream that seals as it's read: hyper would write block after block without looking for an
-/// answer, and if the store has answered and closed the connection, the next write fails and the answer is
-/// lost. That can happen here too, but less often.
-async fn upload<T>(
-    mut sealer: Sealer<'_>,
-    size: u64,
-    body: Option<StreamingBlob>,
-    send: impl AsyncFnOnce(StreamingBlob) -> Reply<T>,
-) -> Reply<T> {
-    let (blocks, sealed) = mpsc::channel(1);
-    let seal = async move {
-        let mut body = reader(body);
-        let mut left = size;
-        loop {
-            let plain = read(&mut body, left.min(BLOCK)).await?;
-            left -= plain.len() as u64;
-            let block = sealer.seal(&plain).map_err(io::Error::other)?;
-            // The body's signed hash is checked at its end, so before the last block.
-            if left == 0 && body.read(&mut [0]).await? != 0 {
-                return Err(io::Error::other("body longer than its Content-Length"));
-            }
-            // Fails if the store's request has.
-            if blocks.send(Ok::<Bytes, io::Error>(block.into())).await.is_err() || left == 0 {
-                return Ok(());
-            }
+/// Passes on a request without a body, and its answer.
+async fn pass(method: Method, target: &Target, headers: HeaderMap, store: &Exchange<'_>) -> Answer {
+    Ok(plain(store.ask(method, target, headers, Outgoing::empty()).await?))
+}
+
+async fn head_object(request: Request, store: &Exchange<'_>) -> Answer {
+    let Request { target, headers, range, .. } = request;
+    let mut answer = store.ask(Method::HEAD, &target, headers, Outgoing::empty()).await?;
+    if answer.status().is_success() {
+        let size = object::plain_size(stored(answer.headers())?).map_err(corrupt)?;
+        let wanted = range.map(|range| range.of(size)).transpose()?;
+        *answer.status_mut() = describe(answer.headers_mut(), wanted.as_ref(), size);
+    }
+    Ok(plain(answer))
+}
+
+async fn list_objects(request: Request, store: &Exchange<'_>) -> Answer {
+    let Request { target, headers, .. } = request;
+    let answer = store.ask(Method::GET, &target, headers, Outgoing::empty()).await?;
+    rewrite(answer, |document| {
+        let Document::ListBucketResult(list) = document else { return Err(unexpected()) };
+        list.contents.iter_mut().try_for_each(|object| plain_size(&mut object.size))
+    })
+}
+
+async fn create_multipart_upload(request: Request, store: &Exchange<'_>) -> Answer {
+    let Request { target, headers, .. } = request;
+    let answer = store.ask(Method::POST, &target, headers, Outgoing::empty()).await?;
+    rewrite(answer, |document| {
+        let Document::InitiateMultipartUploadResult(upload) = document else {
+            return Err(unexpected());
+        };
+        if upload.upload_id.is_empty() {
+            return Err(unavailable("the store sent no upload ID"));
         }
+        *upload = Upload {
+            bucket: Some(target.bucket),
+            key: Some(target.name),
+            // Its random part must be seal's choice: with the store's, parts of two uploads could be mixed.
+            upload_id: UploadId::new(&upload.upload_id).to_string(),
+        };
+        Ok(())
+    })
+}
+
+async fn list_parts(request: Request, store: &Exchange<'_>) -> Answer {
+    let Request { mut target, headers, .. } = request;
+    let id = upload_id(&target)?;
+    target.set("uploadId", id.store_id());
+    let answer = store.ask(Method::GET, &target, headers, Outgoing::empty()).await?;
+    rewrite(answer, |document| {
+        let Document::ListPartsResult(list) = document else { return Err(unexpected()) };
+        list.upload_id = Some(id.to_string());
+        list.parts.iter_mut().try_for_each(|part| plain_size(&mut part.size))
+    })
+}
+
+/// Checks the parts, as a wrong one would leave an object that can't be read.
+async fn complete_multipart_upload(request: Request, store: &Exchange<'_>) -> Answer {
+    let Request { mut target, headers, body, .. } = request;
+    target.set("uploadId", upload_id(&target)?.store_id());
+    let malformed = |why| Error::new(StatusCode::BAD_REQUEST, "MalformedXML", why);
+    let body = read_whole(body).await.map_err(invalid)?;
+    let chosen = match Document::read(&body).map_err(malformed)? {
+        Document::CompleteMultipartUpload(complete) => {
+            unquoted(complete.parts).map_err(malformed)?
+        }
+        _ => return Err(malformed("expected a CompleteMultipartUpload".into())),
     };
-    let sealed = StreamingBlob::wrap(ReceiverStream::new(sealed));
+    if chosen.is_empty() {
+        return Err(malformed("no parts".into()));
+    }
+    if !chosen.iter().zip(1..).all(|(part, i)| part.part_number == i) {
+        let why = "parts must be numbered from 1, in order and without gaps";
+        return Err(Error::new(StatusCode::BAD_REQUEST, "InvalidPartOrder", why));
+    }
+
+    let mut uploaded = Vec::new();
+    let mut list = target.clone();
+    let mut marker = 0;
+    loop {
+        let page = store.ask(Method::GET, &list, HeaderMap::new(), Outgoing::empty()).await?;
+        if page.status() == StatusCode::NOT_FOUND {
+            break;
+        }
+        if !page.status().is_success() {
+            return Ok(plain(page));
+        }
+        let document = Document::read(page.body()).map_err(unavailable)?;
+        let Document::ListPartsResult(page) = document else { return Err(unexpected()) };
+        let before = uploaded.len();
+        uploaded.extend(unquoted(page.parts).map_err(unavailable)?);
+        if page.is_truncated != Some(true) {
+            break;
+        }
+        let next = page.next_part_number_marker.and_then(|next| next.parse().ok()).unwrap_or(0);
+        let is_further = uploaded.len() > before && next > marker;
+        if !is_further || uploaded.len() >= MAX_PART.into() {
+            return Err(unavailable("the store's list of parts doesn't end"));
+        }
+        marker = next;
+        list.set("part-number-marker", &marker.to_string());
+    }
+
+    // If the store doesn't list them all, it can't complete the upload, unless it already has: S3
+    // answers a repeated request like the first. Either way, the answer is the store's.
+    let listed = |part: &Part| {
+        uploaded.iter().find(|p| (p.part_number, &p.e_tag) == (part.part_number, &part.e_tag))
+    };
+    if let Some(parts) = chosen.iter().map(listed).collect::<Option<Vec<_>>>() {
+        let mut sizes = Vec::new();
+        for part in parts {
+            let mut size = part.size;
+            plain_size(&mut size)?;
+            sizes.push(size.ok_or_else(|| unavailable("a part without a size"))?);
+        }
+        object::check_parts(&sizes).map_err(invalid)?;
+    }
+    let answer = store.ask(Method::POST, &target, headers, Outgoing::completion(&chosen)).await?;
+    rewrite(answer, |document| match document {
+        Document::CompleteMultipartUploadResult(_) => Ok(()),
+        _ => Err(unexpected()),
+    })
+}
+
+/// Seals a client's body while it's sent to the store. If the store answers early, as it may with a 412, the
+/// rest isn't needed.
+async fn upload(
+    sealer: Sealer<'_>,
+    size: u64,
+    body: Body,
+    target: &Target,
+    headers: HeaderMap,
+    store: &Exchange<'_>,
+) -> Answer {
+    let (sealed, seal) = Outgoing::sealed(sealer, size, body)?;
     tokio::select! {
-        answer = send(sealed) => answer,
+        answer = store.ask(Method::PUT, target, headers, sealed) => Ok(plain(answer?)),
         Err(error) = seal => Err(invalid(error)),
     }
 }
 
-/// The plaintext that `range` asks for, of an object of `size` bytes. Never empty.
-fn wanted(range: Range, size: u64) -> S3Result<ops::Range<u64>> {
-    let wanted = range.check(size)?;
-    // `check` takes the last bytes of an empty object for a valid range.
-    if wanted.is_empty() { Err(s3_error!(InvalidRange)) } else { Ok(wanted) }
-}
-
-fn reader(body: Option<StreamingBlob>) -> impl AsyncRead + Unpin + Send + Sync {
-    let body = body.unwrap_or_else(|| StreamingBlob::from_bytes(Bytes::new()));
-    StreamReader::new(body.map_err(io::Error::other))
-}
-
-async fn read(body: &mut (impl AsyncRead + Unpin), length: u64) -> io::Result<Vec<u8>> {
-    let mut block = vec![0; usize::try_from(length).map_err(io::Error::other)?];
-    body.read_exact(&mut block).await?;
-    Ok(block)
-}
-
-/// A request of seal's own.
-fn request<T>(input: T) -> S3Request<T> {
-    S3Request {
-        input,
-        method: Default::default(),
-        uri: Default::default(),
-        headers: Default::default(),
-        extensions: Default::default(),
-        credentials: None,
-        region: None,
-        service: None,
-        trailing_headers: None,
+/// The store's answer to a request that gets no document: without a body, unless it's an error that `Document`
+/// has. Its status and headers still say what any other was.
+fn plain(answer: Response<Bytes>) -> Response<Body> {
+    let (head, body) = answer.into_parts();
+    match Document::read(&body) {
+        Ok(error @ Document::Error(_)) if !head.status.is_success() => written(head, &error),
+        _ => Response::from_parts(head, full("")),
     }
 }
 
-fn upload_id(id: &str) -> S3Result<UploadId> {
-    id.parse().map_err(|e: object::Error| s3_error!(e, NoSuchUpload))
+/// An answer with seal's own document, which is in no other encoding that the store may have named.
+fn written(mut head: response::Parts, document: &Document) -> Response<Body> {
+    head.headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    head.headers.remove(CONTENT_ENCODING);
+    Response::from_parts(head, full(document.write()))
 }
 
-fn size(content_length: Option<i64>) -> S3Result<u64> {
-    let size = content_length.ok_or_else(|| s3_error!(MissingContentLength))?;
-    size.try_into().map_err(invalid)
+/// The store's answer, with its document changed by `with` if it succeeded.
+fn rewrite(
+    answer: Response<Bytes>,
+    with: impl FnOnce(&mut Document) -> Result<(), Error>,
+) -> Answer {
+    if !answer.status().is_success() {
+        return Ok(plain(answer));
+    }
+    let (head, body) = answer.into_parts();
+    let mut document = Document::read(&body).map_err(unavailable)?;
+    with(&mut document)?;
+    Ok(written(head, &document))
 }
 
-fn length(size: u64) -> S3Result<i64> {
-    size.try_into().map_err(invalid)
+/// Far longer than any, but 10,000 of them fit in memory.
+const MAX_ETAG: usize = 1024;
+
+/// What seal needs of them, with ETags that can be compared: their quotes are optional.
+fn unquoted(parts: Vec<Part>) -> Result<Vec<Part>, String> {
+    let unquoted = parts.into_iter().map(|part| {
+        if part.e_tag.len() > MAX_ETAG {
+            return Err(format!("the ETag of part {} is too long", part.part_number));
+        }
+        let e_tag = part.e_tag.trim().trim_matches('"').to_owned();
+        Ok(Part { e_tag, last_modified: None, ..part })
+    });
+    unquoted.collect()
 }
 
-fn stored_size(plain: u64) -> S3Result<i64> {
-    length(object::stored_size(plain).map_err(invalid)?)
+/// Makes the headers of an object's those of its plaintext, and answers the status.
+fn describe(headers: &mut HeaderMap, wanted: Option<&ops::Range<u64>>, size: u64) -> StatusCode {
+    headers.remove(CONTENT_RANGE);
+    let Some(wanted) = wanted else {
+        headers.insert(CONTENT_LENGTH, size.into());
+        return StatusCode::OK;
+    };
+    headers.insert(CONTENT_LENGTH, (wanted.end - wanted.start).into());
+    let range = format!("bytes {}-{}/{size}", wanted.start, wanted.end - 1);
+    headers.insert(CONTENT_RANGE, range.try_into().expect("digits are valid in a header"));
+    StatusCode::PARTIAL_CONTENT
 }
 
-fn plain_size(size: &mut Option<i64>) -> S3Result<()> {
+/// The whole object's size in the store.
+fn stored(headers: &HeaderMap) -> Result<u64, Error> {
+    let size = match headers.get(CONTENT_RANGE) {
+        Some(range) => range.to_str().ok().and_then(|range| Some(range.rsplit_once('/')?.1)),
+        None => headers.get(CONTENT_LENGTH).and_then(|size| size.to_str().ok()),
+    };
+    let size = size.and_then(|size| size.parse().ok());
+    size.ok_or_else(|| unavailable("the store sent no size"))
+}
+
+/// A `Range` header's value.
+fn bytes(range: ops::Range<u64>) -> HeaderValue {
+    let value = format!("bytes={}-{}", range.start, range.end - 1);
+    value.try_into().expect("digits are valid in a header")
+}
+
+fn upload_id(target: &Target) -> Result<UploadId, Error> {
+    let id = target.get("uploadId").unwrap_or_default().parse();
+    id.map_err(|e| Error::new(StatusCode::NOT_FOUND, "NoSuchUpload", e))
+}
+
+fn size(content_length: Option<u64>) -> Result<u64, Error> {
+    let why = "send a Content-Length";
+    content_length
+        .ok_or_else(|| Error::new(StatusCode::LENGTH_REQUIRED, "MissingContentLength", why))
+}
+
+fn plain_size(size: &mut Option<u64>) -> Result<(), Error> {
     if let Some(size) = size {
-        let stored = u64::try_from(*size).map_err(unavailable)?;
-        *size = length(object::plain_size(stored).map_err(corrupt)?)?;
+        *size = object::plain_size(*size).map_err(corrupt)?;
     }
     Ok(())
 }
 
-/// The request is wrong.
-fn invalid(error: impl ToString) -> S3Error {
-    s3_error!(InvalidRequest, "{}", error.to_string())
-}
-
-/// The store's data isn't what seal wrote.
-fn corrupt(error: object::Error) -> S3Error {
-    eprintln!("the store's data: {error}");
-    s3_error!(InternalError, "{error}")
-}
-
-/// The store gave no usable answer.
-fn unavailable(error: impl ToString) -> S3Error {
-    s3_error!(ServiceUnavailable, "{}", error.to_string())
+fn unexpected() -> Error {
+    unavailable("the store sent another kind of document")
 }

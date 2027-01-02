@@ -62,6 +62,8 @@ in
         Restart = "always";
         RestartSec = 2;
 
+        # Without free file descriptors, seal takes no connections, and any local process can open many.
+        LimitNOFILE = 524288;
         LimitCORE = 1; # Not 0, with which systemd-coredump still logs the environment, and so the keys.
         DynamicUser = true;
         CapabilityBoundingSet = "";
