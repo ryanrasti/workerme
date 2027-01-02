@@ -3,7 +3,7 @@ import time
 
 SETTINGS = {
     "DOMAIN": "example.com",
-    "CLOUDFLARE_DNS_API_TOKEN": "cloudflare-token-0123456789abcdef0123456",
+    "CLOUDFLARE_DNS_API_TOKEN": TOKEN,
     "AWS_ENDPOINT_URL": "http://store:7070",
     "AWS_ACCESS_KEY_ID": "id",
     "AWS_SECRET_ACCESS_KEY": "secret",
@@ -226,7 +226,7 @@ def variants():
         assert one.succeed("stat -c %a /home/alice/workerme/.env") == "600\n"
         ours = environment(one, "workerd")
         assert "WORKERD_CLUSTER_KEY=" in ours
-        assert "07" * 32 not in ours and "09" * 32 not in ours and "cloudflare-token-0123456789abcdef0123456" not in ours, ours
+        assert "07" * 32 not in ours and "09" * 32 not in ours and TOKEN not in ours, ours
 
 
 def reboot():
