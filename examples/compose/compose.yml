@@ -66,7 +66,6 @@ services:
   # PRIVATE_IP as its comment: each machine changes only its own, beside those of the others.
   cloudflare-ddns:
     image: favonia/cloudflare-ddns:1
-    profiles: [ddns]
     environment:
       CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
       DOMAINS: ${DOMAIN}
