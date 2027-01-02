@@ -12,6 +12,7 @@ let
     (testers.runNixOSTest {
       imports = [ test ];
       globalTimeout = 600;
+      defaults = ./vm.nix;
     })
     config
     ;
@@ -23,4 +24,4 @@ let
     }
   );
 in
-linkFarm config.name scenarios // scenarios // { inherit (config) driver; }
+linkFarm config.name scenarios // scenarios

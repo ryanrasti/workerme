@@ -3,6 +3,7 @@ import re
 
 LOCAL = "http://127.0.0.1:8080"
 HOST = "example.com"  # Where the app is.
+TOKEN = "cloudflare-token-0123456789abcdef0123456"
 
 
 def https():
@@ -37,7 +38,8 @@ def join_tailnet(*machines, options=""):
     """The addresses are 100.64.0.1 and so on, in this order."""
     for machine in machines:
         machine.succeed("systemctl start --no-block tailscaled")
-    wait(store, "headscale users create test")
+    wait(store, "headscale users list")
+    store.succeed("headscale users create test")
     key = store.succeed("headscale preauthkeys create --user 1 --reusable").strip()
     for number, machine in enumerate(machines, 1):
         machine.succeed("systemctl start tailscaled")
@@ -57,7 +59,7 @@ def wait_for_internet(*machines):
 
 def cloudflare(method, path, body=None):
     data = f"-d '{json.dumps(body)}'" if body else ""
-    command = f"curl -sSf -X {method} -H 'Authorization: Bearer cloudflare-token-0123456789abcdef0123456' {data} 'http://127.0.0.1:8001/{path}'"
+    command = f"curl -sSf -X {method} -H 'Authorization: Bearer {TOKEN}' {data} 'http://127.0.0.1:8001/{path}'"
     return json.loads(store.succeed(command))["result"]
 
 
