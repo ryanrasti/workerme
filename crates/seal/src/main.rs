@@ -1,6 +1,7 @@
 //! Runs the proxy, configured by its environment (README.md).
 
 mod access;
+mod body;
 mod error;
 mod object;
 mod proxy;

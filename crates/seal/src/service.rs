@@ -15,12 +15,13 @@ use hyper::http::request::Parts;
 use hyper::{Request, Response};
 
 use crate::access;
+use crate::body::{Body, full};
 use crate::error::{Error, invalid};
 use crate::object::Keys;
 use crate::proxy::{self, Proxy};
 use crate::request::{Range, Target};
 use crate::signature::Signer;
-use crate::store::{Body, Exchange, Store, full};
+use crate::store::{Exchange, Store};
 
 /// How long a connection may wait for its next request, or for more of a body that nothing needs. Longer
 /// than the 90 s after which hyper's clients, such as workerd, stop using an idle connection: a request
@@ -60,8 +61,9 @@ impl Service {
         let store = self.store.exchange();
         let answer = self.answer(head, ClientBody(Some(body)), &store).await;
         Ok(answer.unwrap_or_else(|error| {
+            let status = error.status;
             let mut answer = Response::new(full(error.xml()));
-            *answer.status_mut() = error.status;
+            *answer.status_mut() = status;
             let headers = answer.headers_mut();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
             headers.extend(store.date().map(|date| (DATE, date)));
@@ -78,7 +80,7 @@ impl Service {
     ) -> Result<Response<Body>, Error> {
         let target = Target::parse(&head.uri)?;
         let payload = self.signer.verify(&head, SystemTime::now())?;
-        let operation = target.operation(&head.method)?;
+        let operation = access::operation(&head.method, &target, !body.is_end_stream())?;
         let size = head.headers.get(CONTENT_LENGTH).map(|size| size.to_str().map(str::parse));
         let request = proxy::Request {
             operation,

@@ -21,8 +21,8 @@ use subtle::ConstantTimeEq;
 use time::PrimitiveDateTime;
 use time::macros::format_description;
 
+use crate::body::Body;
 use crate::error::{Error, denied, invalid, unsupported};
-use crate::store::Body;
 
 /// How far a client's clock may be off, as in S3.
 const MAX_SKEW: Duration = Duration::from_secs(15 * 60);
@@ -81,6 +81,10 @@ impl Signer {
         };
 
         let signed: Vec<_> = signed.split(';').collect();
+        // As SigV4 has it. Otherwise one could be repeated until the canonical request is huge.
+        if !signed.is_sorted_by(|a, b| a < b) {
+            return Err(malformed("sorted SignedHeaders"));
+        }
         let must_be_signed = |name: &str| name == "host" || name.starts_with("x-amz-");
         let mut names = headers.keys().map(|name| name.as_str());
         if let Some(name) = names.find(|name| must_be_signed(name) && !signed.contains(name)) {
@@ -282,6 +286,8 @@ mod tests {
         assert_eq!(refusal(edit("EXAMPLE/", "OTHER/")), "InvalidAccessKeyId");
         assert_eq!(refusal(edit("EXAMPLE/", "/")), "InvalidAccessKeyId");
         assert_eq!(refusal(edit("host;", "")), "AccessDenied");
+        assert_eq!(refusal(edit("host;", "host;host;")), malformed);
+        assert_eq!(refusal(edit("host;range", "range;host")), malformed);
         assert_eq!(refusal(edit("AWS4-HMAC-SHA256", "AWS")), "AccessDenied");
         assert_eq!(refusal(edit("f0e8", "f0e9")), mismatch);
         assert_eq!(refusal(edit("Signature=", "Signature=,Signature=")), mismatch);

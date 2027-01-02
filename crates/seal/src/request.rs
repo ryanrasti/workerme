@@ -1,27 +1,21 @@
-//! What a request asks for, by its method and URL.
+//! The parts of a request that seal reads itself: its URL and range.
 
 use std::ops;
 
-use hyper::{HeaderMap, Method, StatusCode, Uri, header};
+use hyper::{HeaderMap, StatusCode, Uri, header};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use crate::error::{Error, invalid, unsupported};
+use crate::error::{Error, invalid};
 
+/// What a path is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operation {
-    PutObject,
-    GetObject,
-    HeadObject,
-    DeleteObject,
-    CreateBucket,
-    DeleteBucket,
-    HeadBucket,
-    CreateMultipartUpload,
-    UploadPart,
-    CompleteMultipartUpload,
-    AbortMultipartUpload,
-    ListParts,
-    ListObjectsV2,
+pub enum Place {
+    /// Without a bucket.
+    Nowhere,
+    Bucket,
+    /// `/<bucket>/`: an object whose name is missing, or a bucket.
+    Nameless,
+    Object,
 }
 
 /// A path-style URL, `/<bucket>[/<object's name>][?<query>]`. Both the client's signature and the request to
@@ -31,10 +25,15 @@ pub struct Target {
     path: String,
     /// Decoded, and each name once.
     query: Vec<(String, String)>,
-    has_bucket: bool,
-    /// Decoded, and empty for a bucket. An object's blocks are bound to it.
+    pub place: Place,
+    /// Decoded.
+    pub bucket: String,
+    /// Decoded, and empty but for an object. Its blocks are bound to it.
     pub name: String,
 }
+
+/// More than any operation has.
+const MAX_PARAMETERS: usize = 16;
 
 /// SigV4's encoding.
 const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
@@ -63,7 +62,7 @@ impl Target {
         for pair in uri.query().unwrap_or_default().split('&').filter(|pair| !pair.is_empty()) {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             let (name, value) = (decode(name, ESCAPED)?, decode(value, ESCAPED)?);
-            if query.iter().any(|(earlier, _)| *earlier == name) {
+            if query.len() == MAX_PARAMETERS || query.iter().any(|(earlier, _)| *earlier == name) {
                 return Err(bad_url());
             }
             query.push((name, value));
@@ -72,35 +71,18 @@ impl Target {
         query.retain(|(name, _)| name != "x-id");
 
         let path_and_slash = path.strip_prefix('/').ok_or_else(bad_url)?;
-        let (bucket, name) = path_and_slash.split_once('/').unwrap_or((path_and_slash, ""));
-        let has_bucket = !bucket.is_empty();
-        Ok(Self { path: uri.path().to_owned(), query, has_bucket, name: name.to_owned() })
-    }
-
-    /// Only parameters that `access` knows for it may follow: some make it another operation.
-    pub fn operation(&self, method: &Method) -> Result<Operation, Error> {
-        use Operation::*;
-        let has = |name| self.get(name).is_some();
-        if !self.has_bucket {
-            return Err(unsupported("requests without a bucket"));
-        }
-        let is_object = !self.name.is_empty();
-        Ok(match (method.as_str(), is_object) {
-            ("PUT", true) if has("uploadId") || has("partNumber") => UploadPart,
-            ("PUT", true) => PutObject,
-            ("GET", true) if has("uploadId") => ListParts,
-            ("GET", true) => GetObject,
-            ("HEAD", true) => HeadObject,
-            ("DELETE", true) if has("uploadId") => AbortMultipartUpload,
-            ("DELETE", true) => DeleteObject,
-            ("POST", true) if has("uploads") => CreateMultipartUpload,
-            ("POST", true) if has("uploadId") => CompleteMultipartUpload,
-            ("GET", false) if self.get("list-type") == Some("2") => ListObjectsV2,
-            ("PUT", false) => CreateBucket,
-            ("DELETE", false) => DeleteBucket,
-            ("HEAD", false) => HeadBucket,
-            _ => return Err(unsupported("this operation")),
-        })
+        let (bucket, name) = match path_and_slash.split_once('/') {
+            Some((bucket, name)) => (bucket, Some(name)),
+            None => (path_and_slash, None),
+        };
+        let place = match name {
+            _ if bucket.is_empty() => Place::Nowhere,
+            None => Place::Bucket,
+            Some("") => Place::Nameless,
+            Some(_) => Place::Object,
+        };
+        let (bucket, name) = (bucket.to_owned(), name.unwrap_or_default().to_owned());
+        Ok(Self { path: uri.path().to_owned(), query, place, bucket, name })
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -112,8 +94,8 @@ impl Target {
         self.query.push((name.to_owned(), value.to_owned()));
     }
 
-    pub fn parameters(&self) -> impl Iterator<Item = &str> {
-        self.query.iter().map(|(name, _)| name.as_str())
+    pub fn query(&self) -> &[(String, String)] {
+        &self.query
     }
 
     /// The path and query, encoded.
@@ -189,30 +171,18 @@ mod tests {
         let target = parse("/b/a/b%20d%2B%C3%A9?prefix=a%2Fb&uploads&x-id=X").unwrap();
         assert_eq!(target.name, "a/b d+é");
         assert_eq!(target.encoded(), "/b/a/b%20d%2B%C3%A9?prefix=a%2Fb&uploads=");
-        assert_eq!(parse("/b").unwrap().name, "");
-        assert_eq!(parse("/b/").unwrap().name, "");
+        for (url, place) in [
+            ("/", Place::Nowhere),
+            ("//x", Place::Nowhere),
+            ("/b", Place::Bucket),
+            ("/b/", Place::Nameless),
+            ("/b/x", Place::Object),
+            ("/b//", Place::Object),
+        ] {
+            assert_eq!(parse(url).unwrap().place, place, "{url}");
+        }
         assert_eq!(parse("/b//x/").unwrap().name, "/x/");
         assert_eq!(parse("http://host/b/x").unwrap().name, "x");
-    }
-
-    #[test]
-    fn operations() {
-        let operation = |method, url| parse(url).unwrap().operation(&method).ok();
-        assert_eq!(operation(Method::PUT, "/b/x?acl"), Some(Operation::PutObject));
-        assert_eq!(operation(Method::PUT, "/b/x?partNumber=1"), Some(Operation::UploadPart));
-        assert_eq!(operation(Method::POST, "/b/x?uploads"), Some(Operation::CreateMultipartUpload));
-        assert_eq!(operation(Method::GET, "/b?list-type=2"), Some(Operation::ListObjectsV2));
-        for (method, url) in [
-            (Method::GET, "/"),
-            (Method::GET, "//x"),
-            (Method::GET, "/b"),
-            (Method::GET, "/b?list-type=1"),
-            (Method::POST, "/b?delete"),
-            (Method::POST, "/b/x"),
-            (Method::PATCH, "/b/x"),
-        ] {
-            assert_eq!(operation(method, url), None, "{url}");
-        }
     }
 
     #[test]
@@ -244,6 +214,9 @@ mod tests {
         ] {
             assert!(parse(url).is_err(), "{url}");
         }
+        let many = |n| (0..n).map(|i| format!("a{i}")).collect::<Vec<_>>().join("&");
+        assert!(parse(&format!("/b?{}", many(MAX_PARAMETERS))).is_ok());
+        assert!(parse(&format!("/b?{}", many(MAX_PARAMETERS + 1))).is_err());
     }
 
     #[test]

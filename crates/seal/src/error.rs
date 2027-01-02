@@ -1,9 +1,10 @@
 //! The errors that seal itself answers, in S3's format.
 
+use bytes::Bytes;
 use hyper::StatusCode;
-use quick_xml::escape::escape;
 
 use crate::object;
+use crate::xml::{Document, Failure};
 
 #[derive(Debug)]
 pub struct Error {
@@ -17,9 +18,9 @@ impl Error {
         Self { status, code, message: message.to_string() }
     }
 
-    pub fn xml(&self) -> String {
-        let (code, message) = (self.code, escape(&self.message));
-        format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>")
+    pub fn xml(self) -> Bytes {
+        let failure = Failure { code: self.code.to_owned(), message: Some(self.message) };
+        Document::Error(failure).write()
     }
 }
 

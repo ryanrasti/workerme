@@ -51,6 +51,18 @@ class Store(BaseHTTPRequestHandler):
             return
         if name == "failed":  # As S3 can, after it began to answer.
             return self.send(200, b"<Error><Code>InternalError</Code></Error>")
+        if name == "planted":  # An upload ID that only some readers of XML would take.
+            planted = f"<!--<UploadId>planted.{'07' * 16}</UploadId>-->"
+            tag = "InitiateMultipartUploadResult"
+            xml = f"\ufeff<{tag}>{planted}<UploadId>x</UploadId></{tag}>"
+            return self.send(200, xml.encode())
+        if name == "hop":
+            self.send_response(404)
+            self.send_header("Connection", "X-Listed")
+            for header in ("X-Listed", "Upgrade", "Trailer", "Proxy-Authenticate"):
+                self.send_header(header, "hop")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if name == "form":
             self.rfile.read(int(self.headers["Content-Length"]))
             is_form = self.headers["Content-Type"] == "multipart/form-data; boundary=b"

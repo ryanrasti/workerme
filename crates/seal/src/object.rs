@@ -102,6 +102,10 @@ impl FromStr for UploadId {
 
     fn from_str(id: &str) -> Result<Self, Error> {
         let (store_id, upload) = id.rsplit_once('.').ok_or(Error("not an upload ID of ours"))?;
+        if store_id.is_empty() {
+            // To the store, the request could be about the object itself.
+            return Err(Error("no store's upload ID"));
+        }
         Ok(Self { store_id: store_id.to_owned(), upload: upload.parse()? })
     }
 }
@@ -362,7 +366,7 @@ mod tests {
         assert_ne!(a.upload, b.upload);
         assert_eq!(a.store_id(), "store.id");
         assert_eq!(a.to_string().parse(), Ok(a));
-        for bad in ["", "id", "id.", "id.00"] {
+        for bad in ["", "id", "id.", "id.00", &format!(".{}", "07".repeat(16))] {
             assert!(bad.parse::<UploadId>().is_err(), "{bad}");
         }
     }

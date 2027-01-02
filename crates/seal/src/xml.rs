@@ -1,208 +1,237 @@
-//! The XML of S3's answers and requests, read by `quick-xml`. Only what must change does.
+//! The XML of S3's requests and answers. Each is read into these structs, and what seal sends is written from
+//! them. So it has only these elements, where they belong, and any reader of it, however simple, finds what
+//! seal meant, and nothing that the store or a client hid in a comment, say.
 
-use std::borrow::Cow;
-use std::ops::Range;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
-use quick_xml::Reader;
-use quick_xml::escape::{escape, unescape};
-use quick_xml::events::Event;
-
-use crate::error::{Error, unavailable};
-
-type Result<T> = std::result::Result<T, String>;
-
-struct Element<'a> {
-    name: &'a str,
-    parent: Option<usize>,
-    /// With its tags.
-    whole: Range<usize>,
-    content: Range<usize>,
+/// By the name of its root.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Document {
+    ListBucketResult(Objects),
+    InitiateMultipartUploadResult(Upload),
+    ListPartsResult(Parts),
+    CompleteMultipartUpload(Complete),
+    CompleteMultipartUploadResult(Completed),
+    Error(Failure),
 }
 
-/// The document's elements, in order. An error if it isn't whole, or its root isn't `root`: a store can
-/// begin to answer 200 and then fail.
-fn elements<'a>(xml: &'a str, root: &str) -> Result<Vec<Element<'a>>> {
-    let mut reader = Reader::from_str(xml);
-    let mut elements = Vec::<Element>::new();
-    let mut open = Vec::new();
-    loop {
-        let start = reader.buffer_position() as usize;
-        let event = reader.read_event().map_err(|e| e.to_string())?;
-        let end = reader.buffer_position() as usize;
-        let (length, is_open) = match &event {
-            Event::Start(tag) => (tag.name().0.len(), true),
-            Event::Empty(tag) => (tag.name().0.len(), false),
-            Event::End(_) => {
-                let ended: usize = open.pop().ok_or("an end without a start")?;
-                elements[ended].whole.end = end;
-                elements[ended].content.end = start;
-                continue;
-            }
-            Event::Eof => break,
-            _ => continue,
-        };
-        let name = &xml[start + 1..][..length];
-        let parent = open.last().copied();
-        if parent.is_none() && (!elements.is_empty() || name != root) {
-            return Err(format!("{name} instead of one {root}"));
-        }
-        if is_open {
-            open.push(elements.len());
-        }
-        elements.push(Element { name, parent, whole: start..end, content: end..end });
-    }
-    if elements.is_empty() || !open.is_empty() {
-        return Err(format!("no whole {root}"));
-    }
-    Ok(elements)
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Objects {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_continuation_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_count: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_keys: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_truncated: Option<bool>,
+    pub contents: Vec<Object>,
+    pub common_prefixes: Vec<CommonPrefix>,
 }
 
-fn text<'a>(xml: &'a str, element: &Element) -> Result<Cow<'a, str>> {
-    let text = &xml[element.content.clone()];
-    if text.contains('<') {
-        return Err(format!("{} has more than text", element.name));
-    }
-    unescape(text).map_err(|e| e.to_string())
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Object {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
 }
 
-/// A store's answer with the text of the elements `names` changed, and without checksums, which are of the
-/// ciphertext. `with` gets each element's name and text.
-pub fn change(
-    xml: &str,
-    root: &str,
-    names: &[&str],
-    mut with: impl FnMut(&str, &str) -> std::result::Result<String, Error>,
-) -> std::result::Result<String, Error> {
-    let mut changed = String::with_capacity(xml.len());
-    let mut copied = 0;
-    for element in elements(xml, root).map_err(unavailable)? {
-        let (replaced, new) = if element.name.starts_with("Checksum") {
-            (element.whole, String::new())
-        } else if names.contains(&element.name) {
-            let new = with(element.name, &text(xml, &element).map_err(unavailable)?)?;
-            (element.content, new)
-        } else {
-            continue;
-        };
-        // Else it's in one that's gone.
-        if replaced.start >= copied {
-            changed += &xml[copied..replaced.start];
-            changed += &escape(&new);
-            copied = replaced.end;
-        }
-    }
-    Ok(changed + &xml[copied..])
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CommonPrefix {
+    pub prefix: String,
 }
 
-/// A part, in an upload's list or in the request to complete one.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Owner {
+    #[serde(rename = "ID")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Upload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// As the store or seal has it.
+    pub upload_id: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Parts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_number_marker: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_part_number_marker: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_truncated: Option<bool>,
+    #[serde(rename = "Part")]
+    pub parts: Vec<Part>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct Part {
-    pub number: u16,
-    /// Without quotes, which are optional.
-    pub etag: String,
-    /// As stored. Only in lists.
+    pub part_number: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    pub e_tag: String,
+    /// Only in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
 }
 
-#[derive(Debug, Default)]
-pub struct Parts {
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Complete {
+    #[serde(rename = "Part")]
     pub parts: Vec<Part>,
-    /// Whether there are more, after number `next`.
-    pub is_truncated: bool,
-    pub next: u16,
 }
 
-pub fn parts(xml: &str, root: &str) -> Result<Parts> {
-    let elements = elements(xml, root)?;
-    let mut list = Parts::default();
-    for (i, element) in elements.iter().enumerate().filter(|(_, e)| e.parent == Some(0)) {
-        match element.name {
-            "IsTruncated" => list.is_truncated = text(xml, element)?.trim() == "true",
-            "NextPartNumberMarker" => list.next = text(xml, element)?.trim().parse().unwrap_or(0),
-            _ => {}
-        }
-        if element.name != "Part" {
-            continue;
-        }
-        let children = || elements[i + 1..].iter().take_while(|e| e.parent != Some(0));
-        let child = |name: &str| {
-            let mut found = children().filter(|e| e.parent == Some(i) && e.name == name);
-            let child = found.next().map(|e| text(xml, e)).transpose()?;
-            if found.next().is_some() { Err(format!("{name} is repeated")) } else { Ok(child) }
-        };
-        let number = child("PartNumber")?.and_then(|n| n.trim().parse().ok());
-        let etag = child("ETag")?.ok_or("a part without an ETag")?;
-        list.parts.push(Part {
-            number: number.ok_or("a part without a number")?,
-            etag: etag.trim().trim_matches('"').to_owned(),
-            size: child("Size")?.and_then(|n| n.trim().parse().ok()),
-        });
-    }
-    Ok(list)
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Completed {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e_tag: Option<String>,
 }
 
-/// The request to complete an upload.
-pub fn complete(parts: &[Part]) -> String {
-    let mut xml = String::from("<CompleteMultipartUpload>");
-    for Part { number, etag, .. } in parts {
-        let etag = escape(format!("\"{etag}\"")).into_owned();
-        xml += &format!("<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>");
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Failure {
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl Document {
+    /// An error if it's cut short, or of no kind above: a store can begin to answer 200 and then fail.
+    pub fn read(xml: &[u8]) -> Result<Self, String> {
+        let xml = str::from_utf8(xml).map_err(|e| e.to_string())?;
+        quick_xml::de::from_str(xml).map_err(|e| e.to_string())
     }
-    xml + "</CompleteMultipartUpload>"
+
+    pub fn write(&self) -> Bytes {
+        let mut xml =
+            quick_xml::se::to_string(self).expect("they all have elements and text alone");
+        // As in S3: some clients look for it.
+        if !matches!(self, Self::Error(_)) {
+            let name_end = xml.find(['>', '/']).expect("it has a root");
+            xml.insert_str(name_end, " xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"");
+        }
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{xml}").into()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn changes_only_what_it_must() {
-        let xml = "<?xml version=\"1.0\"?>\n<L xmlns=\"x\"><Key>&lt;Size>9</Key ><Size>1</Size>\
-                   <ChecksumA><Size>7</Size></ChecksumA><C a='>'> <Size a=\"b\">20</Size></C>\
-                   <ChecksumB/><Sizes>3</Sizes><!-- <Size>4</Size> --></L>\n";
-        let want = "<?xml version=\"1.0\"?>\n<L xmlns=\"x\"><Key>&lt;Size>9</Key ><Size>&lt;1</Size>\
-                    <C a='>'> <Size a=\"b\">&lt;20</Size></C>\
-                    <Sizes>3</Sizes><!-- <Size>4</Size> --></L>\n";
-        let less = |_: &str, n: &str| Ok(format!("<{n}"));
-        assert_eq!(change(xml, "L", &["Size"], less).unwrap(), want);
-        assert!(change(xml, "L", &["Size"], |_, _| Err(unavailable("no"))).is_err());
-        assert!(change(xml, "L", &["C"], less).is_err());
+    fn rewritten(xml: &str) -> Result<String, String> {
+        let xml = Document::read(xml.as_bytes())?.write();
+        let xml = str::from_utf8(&xml).unwrap();
+        let xml = xml.strip_prefix("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n").unwrap();
+        Ok(xml.replacen(" xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"", "", 1))
     }
 
     #[test]
-    fn refuses_what_is_not_whole() {
-        for xml in ["", " ", "text", "<L>", "<L", "<L><a></L>", "<Error/>", "<L/><L/>", "</L>"] {
-            assert!(elements(xml, "L").is_err(), "{xml}");
-        }
-        assert!(elements("<L/>", "L").is_ok());
+    fn writes_only_what_it_knows() {
+        let xml = "\u{feff}<?xml version=\"1.0\"?><!DOCTYPE x><!--<ListPartsResult>-->\n\
+            <ListPartsResult xmlns=\"x\" a='>'><!--<UploadId>1</UploadId>--><Key> &lt;UploadId>é </Key >\
+            <?a <UploadId>2</UploadId>?><Other><UploadId>4</UploadId></Other>\
+            <ChecksumType>6</ChecksumType><Size>7</Size><UploadId b=\"<UploadId>8\">9</UploadId>\
+            <Part> <PartNumber>1</PartNumber><ETag><![CDATA[<UploadId>]]></ETag><Size> 1 </Size>\
+            <ChecksumSHA1/><UploadId>10</UploadId></Part><Owner/></ListPartsResult>";
+        let want = "<ListPartsResult><Key> &lt;UploadId&gt;é </Key><UploadId>9</UploadId><Owner/>\
+            <Part><PartNumber>1</PartNumber><ETag>&lt;UploadId&gt;</ETag><Size>1</Size></Part>\
+            </ListPartsResult>";
+        assert_eq!(rewritten(xml).unwrap(), want);
+        assert_eq!(rewritten(want).unwrap(), want);
     }
 
     #[test]
-    fn reads_parts() {
-        let part = "<PartNumber> 1 </PartNumber><ETag>&quot;a&amp;b&quot;</ETag>";
-        let list = format!(
-            "<L><IsTruncated>true</IsTruncated><NextPartNumberMarker>5</NextPartNumberMarker>\
-             <Part>{part}<Size>7</Size></Part><O><IsTruncated>false</IsTruncated></O></L>"
-        );
-        let found = parts(&list, "L").unwrap();
-        assert_eq!(found.parts, [Part { number: 1, etag: "a&b".into(), size: Some(7) }]);
-        assert!(found.is_truncated);
-        assert_eq!(found.next, 5);
-        let again = parts(&complete(&found.parts), "CompleteMultipartUpload").unwrap();
-        assert_eq!(again.parts, [Part { number: 1, etag: "a&b".into(), size: None }]);
-        assert!(!again.is_truncated);
+    fn has_the_namespace() {
+        let empty = Document::read(b"<ListPartsResult/>").unwrap().write();
+        let root = b"<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>";
+        assert!(empty.ends_with(root), "{empty:?}");
+    }
 
-        for part in [
+    #[test]
+    fn refuses_what_is_not_whole_or_clear() {
+        for xml in [
             "",
-            "<PartNumber>1</PartNumber>",
-            "<ETag>a</ETag>",
-            "<PartNumber>x</PartNumber><ETag>a</ETag>",
-            "<PartNumber>70000</PartNumber><ETag>a</ETag>",
-            "<PartNumber>1</PartNumber><PartNumber>2</PartNumber><ETag>a</ETag>",
-            "<PartNumber>1</PartNumber><ETag><![CDATA[a]]></ETag>",
-            "<PartNumber>1</PartNumber><ETag>&unknown;</ETag>",
+            " ",
+            "text",
+            "<Other/>",
+            "<Error",
+            "<Error>",
+            "<Error/>",
+            "<Error><Code>a</Code>",
+            "<Error><Code>a</Code></Error",
+            "<Error><Code>a</Code><Code>b</Code></Error>",
+            "<Error><Code><Code>a</Code></Code></Error>",
+            "<Error><Code>&unknown;</Code></Error>",
         ] {
-            assert!(parts(&format!("<L><Part>{part}</Part></L>"), "L").is_err(), "{part}");
+            assert!(Document::read(xml.as_bytes()).is_err(), "{xml}");
         }
+        assert!(Document::read(b"<Error><Code>\xff</Code></Error>").is_err());
+        assert_eq!(
+            rewritten("<Error><Code>a</Code></Error>").unwrap(),
+            "<Error><Code>a</Code></Error>"
+        );
+    }
+
+    #[test]
+    fn lists_keep_odd_names() {
+        let xml = "<ListBucketResult><Contents><Key> a\n&#13;&amp;lt; </Key><Size>1</Size></Contents>\
+            <CommonPrefixes><Prefix> </Prefix></CommonPrefixes></ListBucketResult>";
+        assert_eq!(rewritten(xml).unwrap(), xml);
     }
 }

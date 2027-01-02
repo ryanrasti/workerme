@@ -6,20 +6,18 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, future, stream};
-use http_body_util::{BodyDataStream, BodyExt, StreamBody};
-use hyper::body::{Body as HttpBody, Frame};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::Frame;
 use hyper::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderValue, IF_MATCH, RANGE};
 use hyper::{HeaderMap, Method, Response, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::io::StreamReader;
 
+use crate::access::Operation;
+use crate::body::{Body, Outgoing, full, read, read_whole, reader};
 use crate::error::{Error, corrupt, invalid, unavailable};
 use crate::object::{self, BLOCK, Keys, MAX_PART, Opener, STORED_BLOCK, Sealer, UploadId};
-use crate::request::{Operation, Range, Target};
-use crate::store::{Body, Exchange, full, read_whole, whole};
-use crate::xml;
+use crate::request::{Range, Target};
+use crate::store::{Exchange, whole};
+use crate::xml::{Document, Part, Upload};
 
 pub struct Proxy {
     pub keys: Arc<Keys>,
@@ -54,18 +52,13 @@ impl Proxy {
             AbortMultipartUpload => {
                 let Request { mut target, headers, .. } = request;
                 target.set("uploadId", upload_id(&target)?.store_id());
-                pass(Method::DELETE, &target, headers, full(""), store).await
+                pass(Method::DELETE, &target, headers, store).await
             }
             DeleteObject | DeleteBucket => {
-                pass(Method::DELETE, &request.target, request.headers, full(""), store).await
+                pass(Method::DELETE, &request.target, request.headers, store).await
             }
-            HeadBucket => {
-                pass(Method::HEAD, &request.target, request.headers, full(""), store).await
-            }
-            CreateBucket => {
-                let body = read_whole(request.body).await.map_err(invalid)?;
-                pass(Method::PUT, &request.target, request.headers, full(body), store).await
-            }
+            HeadBucket => pass(Method::HEAD, &request.target, request.headers, store).await,
+            CreateBucket => pass(Method::PUT, &request.target, request.headers, store).await,
         }
     }
 
@@ -97,9 +90,9 @@ impl Proxy {
         if range.is_some() {
             headers.insert(RANGE, bytes(0..STORED_BLOCK));
         }
-        let answer = store.send(Method::GET, &target, headers, full("")).await?;
+        let answer = store.send(Method::GET, &target, headers, Outgoing::empty()).await?;
         if !answer.status().is_success() {
-            return Ok(whole(false, answer).await?.map(full));
+            return Ok(plain(whole(false, answer).await?));
         }
         let (mut head, body) = answer.into_parts();
         let stored = stored(&head.headers)?;
@@ -121,7 +114,7 @@ impl Proxy {
             // Of the same version.
             headers.insert(IF_MATCH, etag.clone());
             headers.insert(RANGE, bytes(next * STORED_BLOCK..last));
-            let rest = store.send(Method::GET, &target, headers, full("")).await?;
+            let rest = store.send(Method::GET, &target, headers, Outgoing::empty()).await?;
             if rest.status() != StatusCode::PARTIAL_CONTENT {
                 return Err(unavailable(format!("the store answered a range {}", rest.status())));
             }
@@ -158,55 +151,60 @@ impl Proxy {
     }
 }
 
-/// Passes on a request that has nothing to encrypt, and its answer.
-async fn pass(
-    method: Method,
-    target: &Target,
-    headers: HeaderMap,
-    body: Body,
-    store: &Exchange<'_>,
-) -> Answer {
-    Ok(store.ask(method, target, headers, body).await?.map(full))
+/// Passes on a request without a body, and its answer.
+async fn pass(method: Method, target: &Target, headers: HeaderMap, store: &Exchange<'_>) -> Answer {
+    Ok(plain(store.ask(method, target, headers, Outgoing::empty()).await?))
 }
 
 async fn head_object(request: Request, store: &Exchange<'_>) -> Answer {
     let Request { target, headers, range, .. } = request;
-    let mut answer = store.ask(Method::HEAD, &target, headers, full("")).await?;
+    let mut answer = store.ask(Method::HEAD, &target, headers, Outgoing::empty()).await?;
     if answer.status().is_success() {
         let size = object::plain_size(stored(answer.headers())?).map_err(corrupt)?;
         let wanted = range.map(|range| range.of(size)).transpose()?;
         *answer.status_mut() = describe(answer.headers_mut(), wanted.as_ref(), size);
     }
-    Ok(answer.map(full))
+    Ok(plain(answer))
 }
 
 async fn list_objects(request: Request, store: &Exchange<'_>) -> Answer {
     let Request { target, headers, .. } = request;
-    let answer = store.ask(Method::GET, &target, headers, full("")).await?;
-    change(answer, "ListBucketResult", &["Size"], |_, size| plain_size(size))
+    let answer = store.ask(Method::GET, &target, headers, Outgoing::empty()).await?;
+    rewrite(answer, |document| {
+        let Document::ListBucketResult(list) = document else { return Err(unexpected()) };
+        list.contents.iter_mut().try_for_each(|object| plain_size(&mut object.size))
+    })
 }
 
 async fn create_multipart_upload(request: Request, store: &Exchange<'_>) -> Answer {
     let Request { target, headers, .. } = request;
-    let answer = store.ask(Method::POST, &target, headers, full("")).await?;
-    let mut ids = 0;
-    let answer = change(answer, "InitiateMultipartUploadResult", &["UploadId"], |_, id| {
-        ids += usize::from(!id.is_empty());
-        Ok(UploadId::new(id).to_string())
-    })?;
-    if answer.status().is_success() && ids != 1 {
-        return Err(unavailable("the store sent no upload ID"));
-    }
-    Ok(answer)
+    let answer = store.ask(Method::POST, &target, headers, Outgoing::empty()).await?;
+    rewrite(answer, |document| {
+        let Document::InitiateMultipartUploadResult(upload) = document else {
+            return Err(unexpected());
+        };
+        if upload.upload_id.is_empty() {
+            return Err(unavailable("the store sent no upload ID"));
+        }
+        *upload = Upload {
+            bucket: Some(target.bucket),
+            key: Some(target.name),
+            // Its random part must be seal's choice: with the store's, parts of two uploads could be mixed.
+            upload_id: UploadId::new(&upload.upload_id).to_string(),
+        };
+        Ok(())
+    })
 }
 
 async fn list_parts(request: Request, store: &Exchange<'_>) -> Answer {
     let Request { mut target, headers, .. } = request;
     let id = upload_id(&target)?;
     target.set("uploadId", id.store_id());
-    let answer = store.ask(Method::GET, &target, headers, full("")).await?;
-    change(answer, "ListPartsResult", &["Size", "UploadId"], |name, text| {
-        if name == "Size" { plain_size(text) } else { Ok(id.to_string()) }
+    let answer = store.ask(Method::GET, &target, headers, Outgoing::empty()).await?;
+    rewrite(answer, |document| {
+        let Document::ListPartsResult(list) = document else { return Err(unexpected()) };
+        list.upload_id = Some(id.to_string());
+        list.parts.iter_mut().try_for_each(|part| plain_size(&mut part.size))
     })
 }
 
@@ -214,14 +212,16 @@ async fn list_parts(request: Request, store: &Exchange<'_>) -> Answer {
 async fn complete_multipart_upload(request: Request, store: &Exchange<'_>) -> Answer {
     let Request { mut target, headers, body, .. } = request;
     target.set("uploadId", upload_id(&target)?.store_id());
-    let malformed = |why: String| Error::new(StatusCode::BAD_REQUEST, "MalformedXML", why);
+    let malformed = |why| Error::new(StatusCode::BAD_REQUEST, "MalformedXML", why);
     let body = read_whole(body).await.map_err(invalid)?;
-    let body = str::from_utf8(&body).map_err(|e| malformed(e.to_string()))?;
-    let chosen = xml::parts(body, "CompleteMultipartUpload").map_err(malformed)?.parts;
+    let chosen = match Document::read(&body).map_err(malformed)? {
+        Document::CompleteMultipartUpload(complete) => unquoted(complete.parts),
+        _ => return Err(malformed("expected a CompleteMultipartUpload".into())),
+    };
     if chosen.is_empty() {
         return Err(malformed("no parts".into()));
     }
-    if !chosen.iter().zip(1..).all(|(part, i)| part.number == i) {
+    if !chosen.iter().zip(1..).all(|(part, i)| part.part_number == i) {
         let why = "parts must be numbered from 1, in order and without gaps";
         return Err(Error::new(StatusCode::BAD_REQUEST, "InvalidPartOrder", why));
     }
@@ -230,99 +230,97 @@ async fn complete_multipart_upload(request: Request, store: &Exchange<'_>) -> An
     let mut list = target.clone();
     let mut marker = 0;
     loop {
-        let page = store.ask(Method::GET, &list, HeaderMap::new(), full("")).await?;
+        let page = store.ask(Method::GET, &list, HeaderMap::new(), Outgoing::empty()).await?;
         if page.status() == StatusCode::NOT_FOUND {
             break;
         }
         if !page.status().is_success() {
-            return Ok(page.map(full));
+            return Ok(plain(page));
         }
-        let page = str::from_utf8(page.body()).map_err(unavailable)?;
-        let page = xml::parts(page, "ListPartsResult").map_err(unavailable)?;
+        let document = Document::read(page.body()).map_err(unavailable)?;
+        let Document::ListPartsResult(page) = document else { return Err(unexpected()) };
         let before = uploaded.len();
-        uploaded.extend(page.parts);
-        if !page.is_truncated {
+        uploaded.extend(unquoted(page.parts));
+        if page.is_truncated != Some(true) {
             break;
         }
-        let is_further = uploaded.len() > before && page.next > marker;
+        let next = page.next_part_number_marker.unwrap_or(0);
+        let is_further = uploaded.len() > before && next > marker;
         if !is_further || uploaded.len() >= MAX_PART.into() {
             return Err(unavailable("the store's list of parts doesn't end"));
         }
-        marker = page.next;
+        marker = next;
         list.set("part-number-marker", &marker.to_string());
     }
 
     // If the store doesn't list them all, it can't complete the upload, unless it already has: S3
     // answers a repeated request like the first. Either way, the answer is the store's.
-    let listed =
-        |part: &xml::Part| uploaded.iter().find(|p| p.number == part.number && p.etag == part.etag);
+    let listed = |part: &Part| {
+        uploaded.iter().find(|p| (p.part_number, &p.e_tag) == (part.part_number, &part.e_tag))
+    };
     if let Some(parts) = chosen.iter().map(listed).collect::<Option<Vec<_>>>() {
         let mut sizes = Vec::new();
         for part in parts {
-            let size = part.size.ok_or_else(|| unavailable("a part without a size"))?;
-            sizes.push(object::plain_size(size).map_err(corrupt)?);
+            let mut size = part.size;
+            plain_size(&mut size)?;
+            sizes.push(size.ok_or_else(|| unavailable("a part without a size"))?);
         }
         object::check_parts(&sizes).map_err(invalid)?;
     }
-    // Only what was checked, so without the client's checksums, which are of the plaintext.
-    let chosen = full(xml::complete(&chosen));
-    let answer = store.ask(Method::POST, &target, headers, chosen).await?;
-    change(answer, "CompleteMultipartUploadResult", &[], |_, text| Ok(text.to_owned()))
+    let answer = store.ask(Method::POST, &target, headers, Outgoing::completion(&chosen)).await?;
+    rewrite(answer, |document| match document {
+        Document::CompleteMultipartUploadResult(_) => Ok(()),
+        _ => Err(unexpected()),
+    })
 }
 
-/// Seals a client's body while it's sent to the store. If the store answers early, as it may with a
-/// 412, the rest isn't needed. If the body is bad, the store never gets the last block, so it keeps nothing.
-///
-/// Not a stream that seals as it's read: hyper would write block after block without looking for an
-/// answer, and if the store has answered and closed the connection, the next write fails and the answer is
-/// lost. That can happen here too, but less often.
+/// Seals a client's body while it's sent to the store. If the store answers early, as it may with a 412, the
+/// rest isn't needed.
 async fn upload(
-    mut sealer: Sealer<'_>,
+    sealer: Sealer<'_>,
     size: u64,
     body: Body,
     target: &Target,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     store: &Exchange<'_>,
 ) -> Answer {
-    headers.insert(CONTENT_LENGTH, object::stored_size(size).map_err(invalid)?.into());
-    let (blocks, sealed) = mpsc::channel(1);
-    let seal = async move {
-        let mut body = reader(body);
-        let mut left = size;
-        loop {
-            let plain = read(&mut body, left.min(BLOCK)).await?;
-            left -= plain.len() as u64;
-            let block = sealer.seal(&plain).map_err(io::Error::other)?;
-            // The body's signed hash is checked at its end, so before the last block.
-            if left == 0 && body.read(&mut [0]).await? != 0 {
-                return Err(io::Error::other("body longer than its Content-Length"));
-            }
-            // Fails if the store's request has.
-            if blocks.send(Ok::<Bytes, io::Error>(block.into())).await.is_err() || left == 0 {
-                return Ok(());
-            }
-        }
-    };
-    let sealed = StreamBody::new(ReceiverStream::new(sealed).map_ok(Frame::data)).boxed_unsync();
+    let (sealed, seal) = Outgoing::sealed(sealer, size, body)?;
     tokio::select! {
-        answer = pass(Method::PUT, target, headers, sealed, store) => answer,
+        answer = store.ask(Method::PUT, target, headers, sealed) => Ok(plain(answer?)),
         Err(error) = seal => Err(invalid(error)),
     }
 }
 
-/// The store's answer with its XML changed by `xml::change`, if it succeeded.
-fn change(
+/// The store's answer to a request that gets no document: without a body, unless it's an error that `Document`
+/// has. Its status and headers still say what any other was.
+fn plain(answer: Response<Bytes>) -> Response<Body> {
+    let is_success = answer.status().is_success();
+    answer.map(|body| match Document::read(&body) {
+        Ok(error @ Document::Error(_)) if !is_success => full(error.write()),
+        _ => full(""),
+    })
+}
+
+/// The store's answer, with its document changed by `with` if it succeeded.
+fn rewrite(
     answer: Response<Bytes>,
-    root: &str,
-    names: &[&str],
-    with: impl FnMut(&str, &str) -> Result<String, Error>,
+    with: impl FnOnce(&mut Document) -> Result<(), Error>,
 ) -> Answer {
     if !answer.status().is_success() {
-        return Ok(answer.map(full));
+        return Ok(plain(answer));
     }
     let (head, body) = answer.into_parts();
-    let body = xml::change(str::from_utf8(&body).map_err(unavailable)?, root, names, with)?;
-    Ok(Response::from_parts(head, full(body)))
+    let mut document = Document::read(&body).map_err(unavailable)?;
+    with(&mut document)?;
+    Ok(Response::from_parts(head, full(document.write())))
+}
+
+/// With ETags that can be compared: their quotes are optional.
+fn unquoted(mut parts: Vec<Part>) -> Vec<Part> {
+    for part in &mut parts {
+        part.e_tag = part.e_tag.trim().trim_matches('"').to_owned();
+    }
+    parts
 }
 
 /// Makes the headers of an object's those of its plaintext, and answers the status.
@@ -354,18 +352,6 @@ fn bytes(range: ops::Range<u64>) -> HeaderValue {
     value.try_into().expect("digits are valid in a header")
 }
 
-type Reader = StreamReader<BodyDataStream<Body>, Bytes>;
-
-fn reader(body: impl HttpBody<Data = Bytes, Error = io::Error> + Send + 'static) -> Reader {
-    StreamReader::new(body.boxed_unsync().into_data_stream())
-}
-
-async fn read(body: &mut (impl AsyncRead + Unpin), length: u64) -> io::Result<Vec<u8>> {
-    let mut block = vec![0; usize::try_from(length).map_err(io::Error::other)?];
-    body.read_exact(&mut block).await?;
-    Ok(block)
-}
-
 fn upload_id(target: &Target) -> Result<UploadId, Error> {
     let id = target.get("uploadId").unwrap_or_default().parse();
     id.map_err(|e| Error::new(StatusCode::NOT_FOUND, "NoSuchUpload", e))
@@ -377,7 +363,13 @@ fn size(content_length: Option<u64>) -> Result<u64, Error> {
         .ok_or_else(|| Error::new(StatusCode::LENGTH_REQUIRED, "MissingContentLength", why))
 }
 
-fn plain_size(stored: &str) -> Result<String, Error> {
-    let stored = stored.parse().map_err(unavailable)?;
-    Ok(object::plain_size(stored).map_err(corrupt)?.to_string())
+fn plain_size(size: &mut Option<u64>) -> Result<(), Error> {
+    if let Some(size) = size {
+        *size = object::plain_size(*size).map_err(corrupt)?;
+    }
+    Ok(())
+}
+
+fn unexpected() -> Error {
+    unavailable("the store sent another kind of document")
 }

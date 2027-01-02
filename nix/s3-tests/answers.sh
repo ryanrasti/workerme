@@ -63,6 +63,15 @@ if grep -i checksum parts completed; then fail "passed on the store's checksum";
 checksum='<ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part>'
 expect "200 $date" --data "${complete/'</Part>'/$checksum}" "$url/bucket/200?$upload"
 
+# The store can't choose the random part of an upload's ID.
+body_to=planted expect "200 $date" --request POST "$url/bucket/planted?uploads"
+if grep -qF planted. planted; then fail "passed on a planted upload ID"; fi
+grep -Eq '<UploadId>x\.[0-9a-f]{32}</UploadId>' planted || fail "no upload ID"
+
+# What describes the store's connection.
+s3 --dump-header headers "$url/bucket/hop" > /dev/null
+if grep -i hop headers; then fail "passed on hop-by-hop headers"; fi
+
 # A list of parts that never ends.
 expect "503 $date" --max-time 20 --data "$complete" "$url/bucket/endless?$upload"
 [[ $(grep -c 'GET /bucket/endless' store.log) == 10 ]] || fail "listed more than 10,000 parts"
@@ -130,6 +139,14 @@ expect "501 " --data "$complete" --header 'If-None-Match;' "$url/bucket/200?$upl
 expect "501 " --header 'If-Match;' "$url/bucket/200"
 expect "501 " --head --header 'If-Match;' "$url/bucket/200"
 expect "501 " "$url/"
+# The body could be an object's contents, and would be stored as it is.
+expect "501 " --request PUT --data-binary @body "$url/bucket/"
+expect "501 " --request PUT --data-binary @body "$url/bucket"
+expect "501 " --request DELETE "$url/bucket/"
+# These would be about the object, not an upload.
+expect "404 " --request DELETE "$url/bucket/204?uploadId=.${upload#*.}"
+expect "404 " --upload-file body "$url/bucket/200?partNumber=1&uploadId=.${upload#*.}"
+expect "400 " "$url/bucket?list-type=2$(printf '&a%s' {1..16})"
 expect "501 " --form key=200 --form file=@body "$url/bucket"
 # Before it reads the body.
 python3 - << 'PYTHON'
@@ -165,7 +182,6 @@ expect "400 " --header "$hash" --aws-sigv4 "aws:amz:$region:sts" "$url/bucket/20
 expect "501 " --header 'x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD' "$url/bucket/200"
 # Bodies that aren't the ones signed.
 expect "400 " --request POST --data "$complete" --header "$hash" "$url/bucket/200?$upload"
-expect "400 " --request PUT --data x --header "$hash" "$url/bucket"
 [[ $(wc -l < store.log) == "$puts" ]] || fail "a refused request reached the store"
 
 # A client that reads the answer only once it has sent its whole body still gets it.
