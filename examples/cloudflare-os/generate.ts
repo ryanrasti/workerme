@@ -32,35 +32,51 @@ const release: Release = JSON.parse(
 if (release.manifestVersion !== 1) throw new Error(`unknown manifest version ${release.manifestVersion}`);
 const workers = Object.entries(release.workers);
 
-const str = (text: string) => JSON.stringify(text);
-const json = (value: unknown) => str(JSON.stringify(value));
-const list = (items: string[]) => `[${items.map((item) => `\n      ${item},`).join("")}\n    ]`;
+// A value as Cap'n Proto's text format has it. Nothing else here writes any, so no name or setting of the
+// release can become more than a string. workerd refuses fields that it doesn't know.
+type Value = string | boolean | Embed | Value[] | { [field: string]: Value | undefined };
+class Embed {
+  readonly path: string;
+  constructor(path: string) {
+    this.path = path;
+  }
+}
+
+function capnp(value: Value): string {
+  if (typeof value === "string") {
+    const escape = (c: string) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`;
+    return `"${value.replace(/["\\\x00-\x1f]/g, escape)}"`;
+  }
+  if (typeof value === "boolean") return String(value);
+  if (value instanceof Embed) return `embed ${capnp(value.path)}`;
+  if (Array.isArray(value)) return `[${value.map((item) => `\n${capnp(item)}`).join(",")}]`;
+  const fields = Object.entries(value).filter(([, field]) => field !== undefined);
+  return `(${fields.map(([name, field]) => `${name} = ${capnp(field!)}`).join(", ")})`;
+}
+
+const json = JSON.stringify;
 const upper = (name: string) => name.toUpperCase().replaceAll("-", "_");
 
 function service(name: string, entrypoint?: string, props?: object) {
-  const parts = [`name = ${str(name)}`];
-  if (entrypoint) parts.push(`entrypoint = ${str(entrypoint)}`);
-  if (props) parts.push(`props = (json = ${json(props)})`);
-  return `(${parts.join(", ")})`;
+  return { name, entrypoint, props: props && { json: json(props) } };
 }
 
 // The value of a binding, or undefined to leave it out.
 function binding(worker: Worker, { type, name, service: target, entrypoint }: Worker["bindings"][number]) {
   switch (type) {
     case "kv_namespace":
-      return `kvNamespace = ${service("kv", undefined, { namespace: name })}`;
+      return { kvNamespace: service("kv", undefined, { namespace: name }) };
     case "r2_bucket":
-      return `r2Bucket = ${service("r2", undefined, { bucket: name })}`;
+      return { r2Bucket: service("r2", undefined, { bucket: name }) };
     case "service":
-      return `service = ${service(target!.replace(/^\$WORKER_NAME\((.*)\)$/, "$1"), entrypoint)}`;
+      return { service: service(target!.replace(/^\$WORKER_NAME\((.*)\)$/, "$1"), entrypoint) };
     case "assets":
-      return `service = ${service("assets", "AssetWorker")}`;
+      return { service: service("assets", "AssetWorker") };
     case "worker_loader":
-      return "workerLoader = ()";
+      return { workerLoader: {} };
     case "secret_text": {
       const prefix = `${upper(worker.shortName!)}_`;
-      const variable = name.startsWith(prefix) ? name : prefix + name;
-      return `fromEnvironment = ${str(variable)}`; // null if it isn't set.
+      return { fromEnvironment: name.startsWith(prefix) ? name : prefix + name }; // null if it isn't set.
     }
     case "browser":
     case "ai":
@@ -72,17 +88,21 @@ function binding(worker: Worker, { type, name, service: target, entrypoint }: Wo
 }
 
 function workerService([name, worker]: [string, Worker]) {
-  const bindings = worker.bindings.map((b) => [b.name, binding(worker, b)]);
-  for (const [key, value] of Object.entries(worker.vars)) {
-    bindings.push([key, typeof value === "string" ? `text = ${str(value)}` : `json = ${json(value)}`]);
+  const bindings: Value[] = [];
+  for (const b of worker.bindings) {
+    const value = binding(worker, b);
+    if (value) bindings.push({ name: b.name, ...value });
   }
-  if (worker.kind === "backend") bindings.push(["ADMINS", 'fromEnvironment = "ADMINS"']);
+  for (const [name, value] of Object.entries(worker.vars)) {
+    bindings.push(typeof value === "string" ? { name, text: value } : { name, json: json(value) });
+  }
+  if (worker.kind === "backend") bindings.push({ name: "ADMINS", fromEnvironment: "ADMINS" });
   if (worker.gatekeeperBindingExpansion) {
     const { entrypoint, propsByPackage } = worker.gatekeeperBindingExpansion;
     for (const [gatekeeper, { kind, shortName }] of workers) {
       if (kind !== "gatekeeper") continue;
-      const value = `service = ${service(gatekeeper, entrypoint, propsByPackage[gatekeeper])}`;
-      bindings.push([`GATEKEEPER_${upper(shortName!)}`, value]);
+      const target = service(gatekeeper, entrypoint, propsByPackage[gatekeeper]);
+      bindings.push({ name: `GATEKEEPER_${upper(shortName!)}`, service: target });
     }
   }
 
@@ -93,21 +113,28 @@ function workerService([name, worker]: [string, Worker]) {
   const kinds: Record<string, string> = { esm: "esModule", text: "text", wasm: "wasm" };
   const modules = worker.modules.map(({ name, type, sha256 }) => {
     if (!kinds[type]) throw new Error(`unknown type of module: ${type}`);
-    return `(name = ${str(name)}, ${kinds[type]} = embed ${str(`modules/${sha256}`)})`;
+    return { name, [kinds[type]]: new Embed(`modules/${sha256}`) };
   });
   // The first is the main one.
   const main = worker.modules.findIndex((module) => module.name === worker.mainModule);
   modules.unshift(...modules.splice(main, 1));
 
-  return `(name = ${str(name)}, worker = (
-    compatibilityDate = ${str(worker.compatibilityDate)},
-    compatibilityFlags = [${worker.compatibilityFlags.map(str).join(", ")}],
-    modules = ${list(modules)},
-    bindings = ${list(bindings.filter(([, value]) => value).map(([key, value]) => `(name = ${str(key!)}, ${value})`))},
-    # An object's data belongs to its uniqueKey.
-    durableObjectNamespaces = ${list(classes.map((c) => `(className = ${str(c)}, uniqueKey = ${str(`${name}-${c}`)}, enableSql = true)`))},
-    durableObjectStorage = (localDisk = "do-storage"),
-  ))`;
+  return {
+    name,
+    worker: {
+      compatibilityDate: worker.compatibilityDate,
+      compatibilityFlags: worker.compatibilityFlags,
+      modules,
+      bindings,
+      // An object's data belongs to its uniqueKey.
+      durableObjectNamespaces: classes.map((className) => ({
+        className,
+        uniqueKey: `${name}-${className}`,
+        enableSql: true,
+      })),
+      durableObjectStorage: { localDisk: "do-storage" },
+    },
+  };
 }
 
 const [routerName, router] = workers.find(([, { kind }]) => kind === "router")!;
@@ -119,35 +146,48 @@ const assets = {
   headers: "/*\n  ! ETag\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n",
 };
 
-console.log(`using Workerd = import "/workerd/workerd.capnp";
-
-const config :Workerd.Config = (
-  # The proxy in front tells that the browser uses HTTPS.
-  sockets = [(name = "http", address = "127.0.0.1:8080", service = "assets",
-    http = (forwardedProtoHeader = "X-Forwarded-Proto"))],
-  services = [
-  (name = "do-storage", disk = (writable = true)),
-  (name = "assets", assets = (path = "assets", userWorker = ${service(routerName)}, config = ${json(assets)})),
-  # KV and R2 are workerd's own, and keep their contents in the cluster's bucket.
-  (name = "kv", worker = (
-    compatibilityDate = "2026-01-01",
-    modules = [(name = "kv.js", bundled = "/workerd/kv.js")],
-    bindings = [
-      (name = "SHARD", durableObjectNamespace = "KVNamespace"),
-      (name = "BLOBS", service = "kv-blobs"),
-      (name = "BLOB_CACHE", service = "do-storage"),
-      (name = "CLUSTERED", json = "true"),
-    ],
-    durableObjectNamespaces = [(className = "KVNamespace", uniqueKey = "kv", enableSql = true)],
-    durableObjectStorage = (localDisk = "do-storage"),
-  )),
-  (name = "kv-blobs", bucket = (path = "kv")),
-  (name = "r2", worker = (
-    compatibilityDate = "2026-01-01",
-    modules = [(name = "r2.js", bundled = "/workerd/r2.js")],
-    bindings = [(name = "BLOBS", service = "r2-blobs")],
-  )),
-  (name = "r2-blobs", bucket = (path = "r2")),
-  ${workers.map(workerService).join(",\n  ")},
+const config = {
+  // The proxy in front tells that the browser uses HTTPS.
+  sockets: [
+    {
+      name: "http",
+      address: "127.0.0.1:8080",
+      service: "assets",
+      http: { forwardedProtoHeader: "X-Forwarded-Proto" },
+    },
   ],
-);`);
+  services: [
+    { name: "do-storage", disk: { writable: true } },
+    { name: "assets", assets: { path: "assets", userWorker: service(routerName), config: json(assets) } },
+    // KV and R2 are workerd's own, and keep their contents in the cluster's bucket.
+    {
+      name: "kv",
+      worker: {
+        compatibilityDate: "2026-01-01",
+        modules: [{ name: "kv.js", bundled: "/workerd/kv.js" }],
+        bindings: [
+          { name: "SHARD", durableObjectNamespace: "KVNamespace" },
+          { name: "BLOBS", service: "kv-blobs" },
+          { name: "BLOB_CACHE", service: "do-storage" },
+          { name: "CLUSTERED", json: "true" },
+        ],
+        durableObjectNamespaces: [{ className: "KVNamespace", uniqueKey: "kv", enableSql: true }],
+        durableObjectStorage: { localDisk: "do-storage" },
+      },
+    },
+    { name: "kv-blobs", bucket: { path: "kv" } },
+    {
+      name: "r2",
+      worker: {
+        compatibilityDate: "2026-01-01",
+        modules: [{ name: "r2.js", bundled: "/workerd/r2.js" }],
+        bindings: [{ name: "BLOBS", service: "r2-blobs" }],
+      },
+    },
+    { name: "r2-blobs", bucket: { path: "r2" } },
+    ...workers.map(workerService),
+  ],
+};
+
+console.log(`using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = ${capnp(config)};`);

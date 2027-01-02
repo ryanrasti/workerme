@@ -1,5 +1,7 @@
 # Cloudflare OS
 
+**This is experimental.**
+
 [Cloudflare OS](https://github.com/cloudflare/cloudflare-os) on your own machines, one or several. It is an
 app for the [NixOS](../nixos) example, so first follow [its setup](../../README.md#setup), with the domain
 you want for it.
@@ -19,7 +21,8 @@ In your `flake.nix`, add this to `modules`, and remove the line `app = ./app;` f
    `ADMINS='["you"]'`. It makes that account an admin.
 2. Open the address and create the account at once. Until then, whoever can reach the address can take the
    name, and would be the admin.
-3. In Admin, under Access, turn off "Allow new sign-ups".
+3. Optional: in Admin, under Access, turn off "Allow new sign-ups". While it's on, anyone who can reach the
+   address can make an account, which can use AI models that you pay for, and run code on your machines.
 
 ## Settings
 
@@ -29,16 +32,6 @@ They are in the same `/etc/workerme.env`, and the same on every machine. After a
 - `ADMINS`: the usernames of the admins, as above.
 - `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and so on: an OAuth app for each integration you want. Without
   them, it can't connect accounts. `grep fromEnvironment` in the built `config.capnp` lists them.
-
-## Before you rely on it
-
-- **Keep it private**, as the example is by default.
-- **It runs code that AI wrote, and workerd isn't a hardened sandbox.** Code that breaks out reaches the
-  credentials of your bucket and the key of your cluster. A virtual machine of its own is better.
-- PDF export, Workers AI and receiving email need Cloudflare, and don't work here.
-- On one machine, it is away while workerd restarts. With several, a machine that stops hands its documents
-  to the others within 10 seconds. After a crash, that takes up to 25. Pages that were open may then have to
-  be reloaded, which loses what was typed since.
 
 ## Updating
 
