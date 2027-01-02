@@ -16,7 +16,8 @@ services:
   workerd:
     image: cloudflare/workerd:1.20261227.1
     network_mode: host
-    depends_on: [seal]
+    depends_on: # With this, workerd stops before seal does, through which it hands over its Durable Objects.
+      seal: { condition: service_started, restart: true }
     # app/ is a wrangler project with "no_bundle": true. One in TypeScript or with npm packages needs
     # bundling first: with "main": "dist/index.js", and src/index.ts as the source, run this in it:
     #   npx wrangler deploy src/index.ts --dry-run --bundle --outdir dist

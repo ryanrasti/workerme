@@ -210,6 +210,11 @@ def variants():
         visits(store, https(), "Hello again!")
         assert reached(store, [lan_address(one)], 80, 443, 2019, 7000, 8080, 9000) == [[443]]
 
+    with subtest("a change in .env, which seal reads too, lets workerd hand over first"):
+        alice(one, "echo NEW=1 >> .env && docker compose up -d")
+        visits(one, LOCAL, "Hello again!")
+        one.fail("journalctl | grep -F 'publishing the drain failed'")
+
     with subtest("a front page that breaks off stops the deployment, and says so"):
         edit("s/return new Response.*/return new Response(new ReadableStream({ pull(c) { c.error(1); } }));/")
         assert "the app answers with curl error" in deploy(one, fails=True)
