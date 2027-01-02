@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "cloudflare-os": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798127456,
+        "narHash": "sha256-/N7rJ2cwSk0ZByD8dBtmXXm0HEiML4f8m4sWtbIWznc=",
+        "owner": "cloudflare",
+        "repo": "cloudflare-os",
+        "rev": "f348329877d85e98087aa80f5ff984f1d20b2b67",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cloudflare",
+        "repo": "cloudflare-os",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1794644783,
@@ -18,6 +34,7 @@
     },
     "root": {
       "inputs": {
+        "cloudflare-os": "cloudflare-os",
         "nixpkgs": "nixpkgs"
       }
     }

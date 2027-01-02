@@ -1,8 +1,16 @@
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.cloudflare-os = {
+    url = "github:cloudflare/cloudflare-os";
+    flake = false;
+  };
 
   outputs =
-    { self, nixpkgs, ... }:
+    {
+      self,
+      nixpkgs,
+      cloudflare-os,
+    }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       packages = self.packages.x86_64-linux;
@@ -21,6 +29,9 @@
       packages.x86_64-linux = {
         seal = pkgs.callPackage ./nix/seal/package.nix { };
         workerd = pkgs.callPackage ./nix/workerd/package.nix { };
+        cloudflare-os-release = pkgs.callPackage ./examples/cloudflare-os/release.nix {
+          src = cloudflare-os;
+        };
         update-workerd = pkgs.writeShellApplication {
           name = "update-workerd";
           runtimeInputs = with pkgs; [
@@ -32,6 +43,14 @@
         };
       };
 
+      # Cloudflare OS as an app, for the address where you will open it.
+      lib.cloudflareOs =
+        { url }:
+        pkgs.callPackage ./examples/cloudflare-os/app.nix {
+          inherit url;
+          inherit (packages) cloudflare-os-release;
+        };
+
       nixosModules = {
         default = self.nixosModules.workerme;
         workerme = ./nix/workerme/module.nix; # All of it, with the two below.
@@ -39,8 +58,8 @@
         workerd = ./nix/workerd/module.nix;
       };
 
-      # `nix flake check` runs S3's own test suite and workerd's cluster tests through seal, and the
-      # NixOS example in virtual machines.
+      # `nix flake check` runs S3's own test suite and workerd's cluster tests through seal, Cloudflare OS
+      # with a browser, and the NixOS example in virtual machines.
       checks.x86_64-linux = {
         inherit (packages) seal workerd;
         s3-suite = s3Test "suite";
@@ -62,6 +81,10 @@
                 ${pkgs.callPackage ./nix/workerd/cluster-tests.nix { }}
               touch $out
             '';
+        example-cloudflare-os = pkgs.callPackage ./examples/cloudflare-os/test.nix {
+          app = self.lib.cloudflareOs { url = "http://os.localhost"; };
+          inherit (packages) seal workerd;
+        };
         example-nixos = pkgs.callPackage ./nix/example-tests/nixos.nix {
           inherit (self) nixosModules;
         };
