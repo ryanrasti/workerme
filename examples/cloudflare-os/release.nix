@@ -1,4 +1,4 @@
-# Cloudflare OS's own release, and its frontend that signs in with a password.
+# Cloudflare OS's own release.
 {
   src, # github:cloudflare/cloudflare-os
   stdenv,
@@ -18,41 +18,34 @@ stdenv.mkDerivation (finalAttrs: {
     fetcherVersion = 4;
     hash = "sha256-n5s5ORe+H4TISHi+doK4ISddPJDstPNfOQGiIW0m9T0=";
   };
-  outputs = [
-    "out"
-    "testHelpers" # For test.nix.
-  ];
   nativeBuildInputs = [
     nodejs_24
     pnpm_11
     pnpmConfigHook
   ];
 
+  # The release's frontend is for Cloudflare Access: this one signs in with a password.
   # A cache is no use here, and with it, tasks don't get pnpm's settings from the hook, and sometimes hang.
   postPatch = ''
+    substituteInPlace scripts/release/build-release.ts \
+      --replace-fail 'VITE_CF_ACCESS_MODE: "true"' 'VITE_CF_ACCESS_MODE: "false"' \
+      --replace-fail '"vp", "run",' '"vp", "run", "--no-cache",'
     substituteInPlace package.json packages/gatekeeper-{context,scheduler}/package.json \
       --replace-fail '--cache build' '--no-cache build'
-    substituteInPlace scripts/release/build-release.ts --replace-fail '"vp", "run",' '"vp", "run", "--no-cache",'
   '';
   env.CI_COMMIT_SHA = src.rev;
+  # The second command bundles the Workers, with what the first generates, and describes them in manifest.json.
   buildPhase = ''
     runHook preBuild
     pnpm build
-    # This frontend signs in with a password. The release's own is for Cloudflare Access.
-    cp -r packages/workshop-frontend/dist assets
     node scripts/release/build-release.ts --release-id ${finalAttrs.version} --out release
-    (
-      cd packages/integration-tests/src
-      echo 'export * from "./mock-model"; export * from "./rpc-client";' |
-        ../../workshop-backend/node_modules/.bin/esbuild --bundle --platform=node --format=esm \
-          --outfile=$testHelpers
-    )
     runHook postBuild
   '';
   installPhase = ''
     runHook preInstall
     mkdir $out
-    mv release/{manifest.json,modules} assets $out/
+    mv release/{manifest.json,modules} $out/
+    mv packages/workshop-frontend/dist $out/assets
     runHook postInstall
   '';
   dontFixup = true;

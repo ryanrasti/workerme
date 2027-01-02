@@ -89,7 +89,7 @@
             '';
         example-cloudflare-os = pkgs.callPackage ./examples/cloudflare-os/test.nix {
           app = self.lib.cloudflareOs { url = "http://os.localhost"; };
-          inherit (packages) cloudflare-os-release seal workerd;
+          inherit (packages) seal workerd;
         };
         example-compose = pkgs.callPackage ./nix/example-tests/compose.nix {
           inherit (packages) seal-image;
