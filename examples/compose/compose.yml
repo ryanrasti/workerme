@@ -4,15 +4,12 @@ name: workerme
 
 services:
   seal:
-    image: ghcr.io/ryanrasti/workerme/seal
+    image: ghcr.io/ryanrasti/workerme/seal:0.1.0
     network_mode: host
-    environment:
-      AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL}
-      AWS_REGION: ${AWS_REGION}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      SEAL_KEY_0: ${SEAL_KEY_0} # Add a later SEAL_KEY_1 here, and below as empty.
-      SEAL_LISTEN: 127.0.0.1:9000
+    env_file: .env
+    ulimits: &limits
+      nofile: 524288 # Out of file descriptors, workerd hangs.
+      core: 1 # Not 0, with which systemd-coredump still logs the environment, and so the keys.
     restart: unless-stopped
 
   # It stops when the machine's clock is 2 seconds off, so keep that set by NTP.
@@ -35,11 +32,13 @@ services:
       # as .env has it, and nothing is encrypted.
       AWS_ENDPOINT_URL_S3: http://127.0.0.1:9000
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
-      # These aren't for workerd.
+      # These aren't for workerd. Nor is any later key of seal: add it here, as empty.
       SEAL_KEY_0: ""
+      SEAL_KEY_1: ""
       CLOUDFLARE_DNS_API_TOKEN: ""
     working_dir: /app
     volumes: ["./app:/app:ro", "data:/data"]
+    ulimits: *limits
     stop_grace_period: 30s # It hands its Durable Objects to the other machines.
     restart: unless-stopped
 
@@ -47,6 +46,8 @@ services:
   # connections from outside: Caddy proves through Cloudflare's DNS that the domain is yours, for which it
   # needs a plugin.
   caddy:
+    image: workerme-caddy:2.11.9-0.2.4 # Change it with the versions below, or no machine builds them.
+    pull_policy: never
     build:
       dockerfile_inline: |
         FROM caddy:2.11.9-builder AS builder
@@ -54,7 +55,9 @@ services:
         FROM caddy:2.11.9
         COPY --from=builder /usr/bin/caddy /usr/bin/caddy
     network_mode: host
-    environment: # Compose recreates Caddy when one of these changes, but not when the Caddyfile does.
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    environment:
       DOMAIN: ${DOMAIN:?}
       HTTPS_IP: ${HTTPS_IP:-${PRIVATE_IP}}
       CLOUDFLARE_DNS_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
@@ -65,7 +68,8 @@ services:
   # Keeps an A record of the domain at this machine's private address, or at its public one. The record has
   # PRIVATE_IP as its comment: each machine changes only its own, beside those of the others.
   cloudflare-ddns:
-    image: favonia/cloudflare-ddns:1
+    image: favonia/cloudflare-ddns:1.18.0
+    user: "65529:65529" # Its own is often that of a person, who could then read the token.
     environment:
       CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
       DOMAINS: ${DOMAIN}
@@ -77,7 +81,7 @@ services:
     restart: unless-stopped
 
 configs:
-  Caddyfile:
+  Caddyfile: # After a change, on each machine: docker compose up -d --force-recreate caddy
     content: |
       {
         admin off

@@ -24,7 +24,7 @@ def configure(machine, *more, **settings):
     for name, value in (SETTINGS | settings).items():
         alice(machine, f"grep -q ^{name}= .env && sed -i \"s|^{name}=.*|{name}={value}|\" .env")
     # workerd reads the second before its AWS_ENDPOINT_URL.
-    for line in ("AWS_ENDPOINT_URL_S3=http://store:7070", *more):
+    for line in ("AWS_ENDPOINT_URL_S3=http://store:7070", "SEAL_KEY_1=" + "09" * 32, *more):
         alice(machine, f"echo \"{line}\" >> .env")
 
 
@@ -210,11 +210,23 @@ def variants():
         visits(store, https(), "Hello again!")
         assert reached(store, [lan_address(one)], 80, 443, 2019, 7000, 8080, 9000) == [[443]]
 
+    with subtest("a front page that breaks off stops the deployment, and says so"):
+        edit("s/return new Response.*/return new Response(new ReadableStream({ pull(c) { c.error(1); } }));/")
+        assert "the app answers with curl error" in deploy(one, fails=True)
+
+    with subtest("limits"):
+        for program in ("seal", "workerd"):
+            limits = one.succeed(f"cat /proc/$(pgrep -xo {program})/limits")
+            assert re.search(r"Max core file size +1 +1 ", limits), limits
+            assert re.search(r"Max open files +524288 +524288 ", limits), limits
+
     with subtest("secrets"):
-        assert "SEAL_KEY_0=" + "07" * 32 in environment(one, "seal")
+        for key in ("SEAL_KEY_0=" + "07" * 32, "SEAL_KEY_1=" + "09" * 32):
+            assert key in environment(one, "seal")
+        assert one.succeed("stat -c %a /home/alice/workerme/.env") == "600\n"
         ours = environment(one, "workerd")
         assert "WORKERD_CLUSTER_KEY=" in ours
-        assert "07" * 32 not in ours and "cloudflare-token-0123456789abcdef0123456" not in ours, ours
+        assert "07" * 32 not in ours and "09" * 32 not in ours and "cloudflare-token-0123456789abcdef0123456" not in ours, ours
 
 
 def reboot():

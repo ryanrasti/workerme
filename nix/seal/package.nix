@@ -2,7 +2,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "seal";
-  version = "0.1.0";
+  inherit ((lib.importTOML ../../crates/seal/Cargo.toml).package) version;
   src = lib.fileset.toSource {
     root = ../../.;
     fileset = lib.fileset.unions [

@@ -23,6 +23,5 @@ in
   users.users.root = authorized;
   users.users.alice = authorized // {
     isNormalUser = true;
-    uid = 1001; # Not that of workerd's image.
   };
 }

@@ -16,6 +16,7 @@ let
   # Caddy and its plugin have the versions of the example.
   compose = builtins.readFile ../../examples/compose/compose.yml;
   plugin = builtins.head (builtins.match ".* --with ([^\n]+).*" compose);
+  caddy-tag = "${caddy.version}-${lib.last (lib.splitString "@v" plugin)}";
   # The official image, as the example has it.
   release = lib.importJSON ../workerd/release.json;
   workerd-image =
@@ -27,6 +28,10 @@ let
       }
       // release.image
     );
+  # What a user gets is the image that is tested here.
+  sealed =
+    assert lib.hasInfix "image: ${seal-image.imageName}:${seal-image.imageTag}\n" compose;
+    seal-image;
   # Containers need to trust the store too.
   trust = "SSL_CERT_FILE=${
     runCommand "ca-bundle.crt" { } ''
@@ -36,9 +41,10 @@ let
   # What compose.yml builds from the stock images, which needs the internet.
   caddy-image =
     assert lib.hasInfix "FROM caddy:${caddy.version}\n" compose;
+    assert lib.hasInfix "image: workerme-caddy:${caddy-tag} " compose;
     dockerTools.buildLayeredImage {
       name = "workerme-caddy";
-      tag = "latest";
+      tag = caddy-tag;
       config = {
         Cmd = [
           "${
@@ -58,17 +64,18 @@ let
       };
     };
   # What the stock image has.
-  ddns-image = dockerTools.buildLayeredImage {
-    name = "favonia/cloudflare-ddns";
-    tag = "1";
-    config = {
-      Entrypoint = [ (lib.getExe cloudflare-ddns) ];
-      User = "1000:1000";
-      Env = [ trust ];
+  ddns-image =
+    assert lib.hasInfix "image: favonia/cloudflare-ddns:${cloudflare-ddns.version}\n" compose;
+    dockerTools.buildLayeredImage {
+      name = "favonia/cloudflare-ddns";
+      tag = cloudflare-ddns.version;
+      config = {
+        Entrypoint = [ (lib.getExe cloudflare-ddns) ];
+        Env = [ trust ];
+      };
     };
-  };
   images = [
-    seal-image
+    sealed
     workerd-image
     caddy-image
     ddns-image
