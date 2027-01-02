@@ -22,6 +22,8 @@ Fill in a copy of [`.env.example`](examples/.env.example), the same for every ma
 
 - **Docker Compose**: put it at `~/workerme/.env`. Give your domain an A record, "DNS only", for each
   machine's Tailscale address.
+  Recommended: a firewall that lets in only Tailscale. The example listens only on the Tailscale address, but
+  Linux can still accept crafted packets for it from the local network.
 - **NixOS**: put it at `/etc/workerme.env`, readable by root only. Start from
   [`examples/nixos`](examples/nixos), or add its `services.workerme` to your own configuration. It adds the DNS
   records itself.
