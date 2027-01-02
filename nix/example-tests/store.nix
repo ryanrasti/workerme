@@ -17,12 +17,16 @@ let
         privateKey = "${certificate}/key.pem";
         httpPort = 80;
         tlsPort = 443;
+        # In seconds.
+        retryAfter.authz = 1;
+        retryAfter.order = 1;
       };
     }
   );
   service = service: { wantedBy = [ "multi-user.target" ]; } // service;
 in
 {
+  imports = [ ./vm.nix ];
   networking.firewall.enable = false;
   systemd.services.store = service {
     environment = {
@@ -53,6 +57,8 @@ in
       dns.base_domain = "tailnet";
       dns.override_local_dns = true;
       dns.nameservers.global = [ address ];
+      tuning.node_store_batch_timeout = "10ms";
+      tuning.batch_change_delay = "10ms";
     };
   };
 
@@ -70,7 +76,7 @@ in
     config = ''
       example.com {
         file ${zone} {
-          reload 1s
+          reload 100ms
         }
       }
       . {
@@ -85,7 +91,6 @@ in
   };
   systemd.services.coredns.after = [ "cloudflare.service" ];
   networking.nameservers = [ address ];
-  networking.resolvconf.extraConfig = "name_server_blacklist='10.0.2.3 fec0::3'"; # QEMU's, without internet.
   services.caddy = {
     enable = true;
     virtualHosts."https://acme-v02.api.letsencrypt.org" = {
