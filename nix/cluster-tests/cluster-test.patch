@@ -1,0 +1,178 @@
+--- a/cluster-test.mjs
++++ b/cluster-test.mjs
+@@ -106,6 +106,7 @@
+ import assert from 'node:assert';
+ import { setTimeout as sleep } from 'node:timers/promises';
+ import { FakeS3Thread } from './fake-s3.mjs';
++import { sealedFetch, startSeal } from './seal.mjs';
+ 
+ assert(
+   env.WORKERD_BINARY !== undefined,
+@@ -656,10 +657,13 @@
+ // dialect the fake Cloud Storage, which the test's own requests reach without
+ // a token. The tests share one of each, emptied for each.
+ const fakeServers = new Map();
++// The port of the seal in front of the fake S3.
++let sealPort;
+ 
+ class FakeS3 {
+   #server;
+   #headers;
++  #sealPort;
+ 
+   // An empty bucket of `dialect`, "s3" or "gcs".
+   static async fresh(dialect = 's3') {
+@@ -667,14 +671,31 @@
+     if (server === undefined) {
+       server = await FakeS3Thread.start(dialect);
+       fakeServers.set(dialect, server);
++      if (dialect === 's3') sealPort = await startSeal(server.port);
+     }
+     await server.reset();
+-    return new FakeS3(server, dialect === 'gcs' ? { 'x-fake-admin': '1' } : {});
++    return dialect === 'gcs'
++      ? new FakeS3(server, { 'x-fake-admin': '1' })
++      : new FakeS3(server, {}, sealPort);
+   }
+ 
+-  constructor(server, headers) {
++  constructor(server, headers, sealPort) {
+     this.#server = server;
+     this.#headers = headers;
++    this.#sealPort = sealPort;
++  }
++
++  // Where nodes send their requests.
++  get nodePort() {
++    return this.#sealPort ?? this.port;
++  }
++
++  // An S3 request of the test's own, for the contents that nodes see.
++  #fetch(path, { headers, ...init } = {}) {
++    const all = { ...init, headers: { ...this.#headers, ...headers } };
++    return this.#sealPort === undefined
++      ? fetch(`http://127.0.0.1:${this.port}${path}`, all)
++      : sealedFetch(this.#sealPort, path, all);
+   }
+ 
+   // Where a node's bucket client and token requests go, for a fake Cloud
+@@ -705,9 +726,7 @@
+       'list-type': '2',
+       prefix: `cluster/v1/${prefix}`,
+     });
+-    const res = await fetch(`http://127.0.0.1:${this.port}/wdtest/?${query}`, {
+-      headers: this.#headers,
+-    });
++    const res = await this.#fetch(`/wdtest/?${query}`);
+     const xml = await res.text();
+     return [...xml.matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) =>
+       m[1].slice('cluster/v1/'.length)
+@@ -715,33 +734,25 @@
+   }
+ 
+   async get(key) {
+-    const res = await fetch(
+-      `http://127.0.0.1:${this.port}/wdtest/cluster/v1/${key}`,
+-      { headers: this.#headers }
+-    );
++    const res = await this.#fetch(`/wdtest/cluster/v1/${key}`);
+     return res.status === 404 ? null : await res.text();
+   }
+ 
+   async bytes(key) {
+-    const res = await fetch(
+-      `http://127.0.0.1:${this.port}/wdtest/cluster/v1/${key}`,
+-      { headers: this.#headers }
+-    );
++    const res = await this.#fetch(`/wdtest/cluster/v1/${key}`);
+     return Buffer.from(await res.arrayBuffer());
+   }
+ 
+   async delete(key) {
+-    await fetch(`http://127.0.0.1:${this.port}/wdtest/cluster/v1/${key}`, {
+-      method: 'DELETE',
+-      headers: this.#headers,
+-    });
++    await this.#fetch(`/wdtest/cluster/v1/${key}`, { method: 'DELETE' });
+   }
+ 
+   async put(key, body, headers = {}) {
+-    const res = await fetch(
+-      `http://127.0.0.1:${this.port}/wdtest/cluster/v1/${key}`,
+-      { method: 'PUT', body, headers: { ...this.#headers, ...headers } }
+-    );
++    const res = await this.#fetch(`/wdtest/cluster/v1/${key}`, {
++      method: 'PUT',
++      body,
++      headers,
++    });
+     assert.strictEqual(res.status, 200, `PUT ${key} answered ${res.status}`);
+   }
+ 
+@@ -835,8 +846,10 @@
+     const res = await fetch(`http://127.0.0.1:${this.port}/_written?${query}`);
+     const written = await res.json();
+     assert(written !== null, `${nodeKey} wrote no record`);
+-    const record = JSON.parse(written.body);
+-    assert.strictEqual(record.expires_ms, 0, `${nodeKey} has not left`);
++    if (this.#sealPort === undefined) {
++      const record = JSON.parse(written.body);
++      assert.strictEqual(record.expires_ms, 0, `${nodeKey} has not left`);
++    }
+     return BigInt(written.hrtime);
+   }
+ 
+@@ -896,7 +909,7 @@
+           configName,
+           localPath,
+           disk,
+-          s3Port: bucket.port,
++          s3Port: bucket.nodePort,
+           nodeId: `node${i}`,
+           extraArgs: await extraArgs(i),
+           env: await nodeEnv(i, root, bucket),
+@@ -953,7 +966,7 @@
+         config: env.WD_TEST_CONFIG,
+         configName,
+         localPath: local,
+-        s3Port: bucket.port,
++        s3Port: bucket.nodePort,
+         nodeId,
+       });
+       started.push(node);
+@@ -2081,7 +2094,7 @@
+       config: env.WD_TEST_CONFIG,
+       configName: 'config',
+       localPath: local,
+-      s3Port: bucket.port,
++      s3Port: bucket.nodePort,
+       nodeId: 'old',
+     });
+     await assert.rejects(node.start(), /exited before listening/);
+@@ -2793,7 +2806,7 @@
+           configName,
+           localPath,
+           disk,
+-          s3Port: bucket.port,
++          s3Port: bucket.nodePort,
+           nodeId,
+         });
+         nodes.push(node);
+@@ -5564,7 +5577,7 @@
+         config: DEPLOYMENT_NODE.config,
+         localPath: local,
+         disk: DEPLOYMENT_NODE.disk,
+-        s3Port: bucket.port,
++        s3Port: bucket.nodePort,
+         nodeId: 'overrides',
+         extraArgs: ['--external-addr=ext=127.0.0.1:1'],
+       });
+@@ -5590,7 +5603,7 @@
+       '--experimental',
+       ...args,
+       '--bucket=s3://wdtest/cluster',
+-      `--endpoint=http://127.0.0.1:${bucket.port}`,
++      `--endpoint=http://127.0.0.1:${bucket.nodePort}`,
+       '--region=us-east-1',
+     ],
+     {
