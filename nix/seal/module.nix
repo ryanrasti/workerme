@@ -48,6 +48,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # With this, from Linux 6.19, systemd-coredump logs the environment whatever LimitCORE is. Without, it
+    # takes the machine's dumps as on older kernels.
+    systemd.services.systemd-coredumpd.enable = false;
+
     systemd.services.seal = {
       description = "S3 proxy that encrypts object contents";
       wantedBy = [ "multi-user.target" ];
