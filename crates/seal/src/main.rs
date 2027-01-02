@@ -107,6 +107,8 @@ async fn serve(listener: TcpListener, proxy: Arc<Service>) {
                 .auto_date_header(false)
                 .timer(TokioTimer::new())
                 .header_read_timeout(IDLE)
+                // Anyone who can connect makes it hold this much, for each connection.
+                .max_buf_size(64 << 10)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });

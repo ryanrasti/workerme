@@ -55,7 +55,9 @@ if grep -qi checksum headers; then fail "passed on the store's checksum"; fi
 upload="uploadId=x.$(printf '07%.0s' {1..16})"
 part='<Part><PartNumber>1</PartNumber><ETag>e</ETag></Part>'
 complete="<CompleteMultipartUpload>$part</CompleteMultipartUpload>"
-body_to=parts expect "200 $date" "$url/bucket/200?$upload"
+body_to=parts expect "200 $date" --dump-header headers "$url/bucket/200?$upload"
+grep -qix $'content-type: application/xml\r' headers || fail "passed on the type of the store's XML"
+if grep -qi '^content-encoding' headers; then fail "passed on the encoding of the store's XML"; fi
 grep -q '<Size>1</Size>' parts || fail "no part"
 body_to=completed expect "200 $date" --data "$complete" "$url/bucket/200?$upload"
 grep -q '<ETag>' completed || fail "no ETag"
@@ -200,6 +202,10 @@ connection = http.client.HTTPConnection("127.0.0.1", 7220)
 connection.request("PUT", "/bucket/200", bytes(32_000_000))
 assert connection.getresponse().status == 403
 PYTHON
+
+# What an unsigned request can make seal hold.
+for i in 1 2 3 4; do echo "X-Long-$i: $(head -c 80000 /dev/zero | tr '\0' a)"; done > long
+expect "431 " --header @long "$url/bucket/200"
 
 kill "$store"
 wait "$store" 2> /dev/null || true

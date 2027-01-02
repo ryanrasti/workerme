@@ -8,7 +8,11 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, future, stream};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
-use hyper::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderValue, IF_MATCH, RANGE};
+use hyper::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH,
+    RANGE,
+};
+use hyper::http::response;
 use hyper::{HeaderMap, Method, Response, StatusCode};
 
 use crate::access::Operation;
@@ -246,7 +250,7 @@ async fn complete_multipart_upload(request: Request, store: &Exchange<'_>) -> An
         if page.is_truncated != Some(true) {
             break;
         }
-        let next = page.next_part_number_marker.unwrap_or(0);
+        let next = page.next_part_number_marker.and_then(|next| next.parse().ok()).unwrap_or(0);
         let is_further = uploaded.len() > before && next > marker;
         if !is_further || uploaded.len() >= MAX_PART.into() {
             return Err(unavailable("the store's list of parts doesn't end"));
@@ -296,11 +300,18 @@ async fn upload(
 /// The store's answer to a request that gets no document: without a body, unless it's an error that `Document`
 /// has. Its status and headers still say what any other was.
 fn plain(answer: Response<Bytes>) -> Response<Body> {
-    let is_success = answer.status().is_success();
-    answer.map(|body| match Document::read(&body) {
-        Ok(error @ Document::Error(_)) if !is_success => full(error.write()),
-        _ => full(""),
-    })
+    let (head, body) = answer.into_parts();
+    match Document::read(&body) {
+        Ok(error @ Document::Error(_)) if !head.status.is_success() => written(head, &error),
+        _ => Response::from_parts(head, full("")),
+    }
+}
+
+/// An answer with seal's own document, which is in no other encoding that the store may have named.
+fn written(mut head: response::Parts, document: &Document) -> Response<Body> {
+    head.headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    head.headers.remove(CONTENT_ENCODING);
+    Response::from_parts(head, full(document.write()))
 }
 
 /// The store's answer, with its document changed by `with` if it succeeded.
@@ -314,7 +325,7 @@ fn rewrite(
     let (head, body) = answer.into_parts();
     let mut document = Document::read(&body).map_err(unavailable)?;
     with(&mut document)?;
-    Ok(Response::from_parts(head, full(document.write())))
+    Ok(written(head, &document))
 }
 
 /// Far longer than any, but 10,000 of them fit in memory.

@@ -111,7 +111,7 @@ class Store(BaseHTTPRequestHandler):
                 following = None
             if following is None:
                 etag = "e" * 2000 if name == "huge" else "e"
-                answer = f"<IsTruncated>false</IsTruncated>{part(1, etag)}"
+                answer = f"<IsTruncated>false</IsTruncated><NextPartNumberMarker/>{part(1, etag)}"
             else:
                 parts = "".join(part(marker + i + 1) for i in range(PARTS))
                 marker = f"<NextPartNumberMarker>{following}</NextPartNumberMarker>"
@@ -122,6 +122,9 @@ class Store(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("ETag", '"e"')
         self.send_header("x-amz-checksum-crc32", "AAAAAA==")
+        if b"<ListPartsResult" in body:  # What seal writes isn't in this.
+            self.send_header("Content-Type", "application/xml; charset=utf-7")
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body) if self.command != "PUT" else 0))
         self.end_headers()
         if self.command in ("GET", "POST"):

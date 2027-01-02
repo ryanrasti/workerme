@@ -100,11 +100,12 @@ pub struct Parts {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub part_number_marker: Option<u32>,
+    pub part_number_marker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_part_number_marker: Option<u32>,
+    /// Stores may leave it empty on the last page.
+    pub next_part_number_marker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_parts: Option<u32>,
+    pub max_parts: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_truncated: Option<bool>,
     #[serde(rename = "Part")]
