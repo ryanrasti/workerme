@@ -3,17 +3,24 @@
   app,
   seal,
   workerd,
-  cloudflare-os-release,
   cacert,
   chromium,
   curl,
   dejavu_fonts,
+  fetchzip,
   makeFontsConf,
   nodejs_24,
   playwright-driver,
   runCommand,
   versitygw,
 }:
+let
+  # A client for the app's API.
+  capnweb = fetchzip {
+    url = "https://registry.npmjs.org/capnweb/-/capnweb-0.13.1.tgz";
+    hash = "sha256-tNTZV1JsGhH93QDpJaHrxNYh/7cHjJDM+a33n39qKHE=";
+  };
+in
 runCommand "example-cloudflare-os"
   {
     nativeBuildInputs = [
@@ -29,9 +36,9 @@ runCommand "example-cloudflare-os"
   }
   ''
     export HOME=$PWD
-    cp ${./test.mjs} test.mjs
-    ln -s ${cloudflare-os-release.testHelpers} helpers.mjs
+    cp ${./test.ts} test.ts
+    ln -s ${capnweb} capnweb
     ln -s ${playwright-driver} playwright
-    node test.mjs ${app} $(command -v chromium)
+    node test.ts ${app} $(command -v chromium)
     touch $out
   ''

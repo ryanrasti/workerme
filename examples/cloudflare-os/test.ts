@@ -1,26 +1,31 @@
 // Cloudflare OS on two nodes, a and b, with one bucket and a seal for each node. See test.nix.
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
-import { connect, scriptedChatCompletions, waitForIdleChat } from './helpers.mjs';
-import { chromium } from './playwright/index.mjs';
+import { newWebSocketRpcSession } from './capnweb/dist/index.js';
+import playwright, { type BrowserContext, type Page } from './playwright/index.js';
+
+type Session = Awaited<ReturnType<BrowserContext['storageState']>>;
 
 const [built, chromiumPath] = process.argv.slice(2);
 const dir = process.cwd();
 const app = join(dir, 'app');
 const store = join(dir, 'store');
+const json = JSON.stringify;
 const secret = () => randomBytes(32).toString('hex');
 const s3 = { AWS_REGION: 'us-east-1', AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: secret() };
 const sealKey = secret();
 const clusterKey = secret();
 
-async function until(what, seconds, ready) {
+async function until(what: string, seconds: number, ready: () => Promise<unknown>) {
   const end = Date.now() + seconds * 1000;
   while (Date.now() < end) {
     if (await ready().catch(() => false)) return;
@@ -29,12 +34,10 @@ async function until(what, seconds, ready) {
   throw new Error(`${what}: not within ${seconds} s`);
 }
 
-function start(name, command, args, env) {
+function start(name: string, command: string, args: string[], env: NodeJS.ProcessEnv) {
   const log = openSync(join(dir, `${name}.log`), 'a');
   const { PATH, SSL_CERT_FILE } = process.env;
-  const child = spawn(command, args, { cwd: app, stdio: ['ignore', log, log], env: { PATH, SSL_CERT_FILE, ...env } });
-  child.stopped = new Promise((done) => child.on('exit', done));
-  return child;
+  return spawn(command, args, { cwd: app, stdio: ['ignore', log, log], env: { PATH, SSL_CERT_FILE, ...env } });
 }
 
 // The app, whose Workers may also reach this machine, for the model.
@@ -57,7 +60,15 @@ async function startStore() {
 }
 
 class Node {
-  constructor(name, number) {
+  readonly name: string;
+  readonly disk: string;
+  readonly http: string;
+  readonly cluster: string;
+  readonly seal: string;
+  private sealed = false;
+  private process?: ChildProcess;
+
+  constructor(name: string, number: number) {
     this.name = name;
     this.disk = join(dir, name);
     this.http = `127.0.0.1:${8080 + number}`;
@@ -67,7 +78,8 @@ class Node {
 
   async start() {
     if (!this.sealed) {
-      this.sealed = start(`seal-${this.name}`, 'seal', [], {
+      this.sealed = true;
+      start(`seal-${this.name}`, 'seal', [], {
         ...s3,
         AWS_ENDPOINT_URL: 'http://127.0.0.1:7070',
         SEAL_KEY_0: sealKey,
@@ -87,14 +99,15 @@ class Node {
     await until(`node ${this.name}`, 60, async () => (await fetch(`http://${this.cluster}/ready`)).ok);
   }
 
-  async stop(signal) {
-    this.process.kill(signal);
-    await this.process.stopped;
+  async stop(signal: NodeJS.Signals) {
+    const stopped = once(this.process!, 'exit');
+    this.process!.kill(signal);
+    await stopped;
   }
 
   // A page for which the app's address leads to this node, as DNS could.
-  async page(storageState) {
-    const browser = await chromium.launch({
+  async page(storageState?: Session) {
+    const browser = await playwright.chromium.launch({
       executablePath: chromiumPath,
       args: [`--host-resolver-rules=MAP os.localhost:80 ${this.http}`],
     });
@@ -109,24 +122,24 @@ const keys = () =>
     .map((entry) => join(entry.parentPath, entry.name).slice(store.length + 1));
 
 // An object's contents, decrypted by seal.
-const unsealed = (key) =>
+const unsealed = (key: string) =>
   execFileSync('curl', [
     ...['--silent', '--fail', '--user', `${s3.AWS_ACCESS_KEY_ID}:${s3.AWS_SECRET_ACCESS_KEY}`],
     ...['--aws-sigv4', `aws:amz:${s3.AWS_REGION}:s3`, `http://${a.seal}/${key}`],
   ]);
 
 // workerd compresses what it stores.
-const contents = (bytes) => (bytes.subarray(0, 2).toString('hex') === '1f8b' ? gunzipSync(bytes) : bytes);
+const contents = (bytes: Buffer) => (bytes.subarray(0, 2).toString('hex') === '1f8b' ? gunzipSync(bytes) : bytes);
 
 // The node that runs a Durable Object, by workerd's records in the bucket.
-function runningOn(object) {
-  const leader = keys().find((key) => key.endsWith(`/${object}/leader.json`));
-  const { node } = JSON.parse(unsealed(leader));
-  const record = unsealed(keys().find((key) => key.endsWith(`/nodes/${node}.json`))).toString();
+function runningOn(object: string) {
+  const read = (end: string) => unsealed(keys().find((key) => key.endsWith(end))!).toString();
+  const { node } = JSON.parse(read(`/${object}/leader.json`));
+  const record = read(`/nodes/${node}.json`);
   return [a, b].find(({ cluster }) => record.includes(cluster));
 }
 
-async function signUp(page) {
+async function signUp(page: Page) {
   const password = secret();
   await page.goto('http://os.localhost/signup');
   await page.getByLabel('Username').fill('tester');
@@ -136,16 +149,16 @@ async function signUp(page) {
   await page.getByPlaceholder('How should we call you?').fill('Tester');
   const next = page.getByRole('button', { name: 'Next', exact: true });
   const done = page.getByRole('button', { name: "Let's build" });
-  while (!(await done.isVisible())) {
-    if (await next.isEnabled()) await next.click();
-    await sleep(500);
-  }
+  await until('the end of the questions', 30, async () => {
+    if (await done.isVisible()) return true;
+    await next.click({ timeout: 1000 });
+  });
   await done.click();
   await page.getByText('What are we working on?').waitFor();
 }
 
 // Makes a document. Answers the path of its workspace.
-async function makeDocument(page) {
+async function makeDocument(page: Page) {
   await page.goto('http://os.localhost/blueprint/format.document');
   await page.getByRole('button', { name: 'Create Gadget' }).click();
   await page.waitForURL('**/workspace/*');
@@ -153,22 +166,22 @@ async function makeDocument(page) {
 }
 
 // The document is in a frame of the page.
-const editor = (page) => page.frameLocator('iframe').locator('[contenteditable=true]').first();
+const editor = (page: Page) => page.frameLocator('iframe').locator('[contenteditable=true]').first();
 
-async function type(page, text) {
+async function type(page: Page, text: string) {
   await editor(page).click();
   await page.keyboard.press('Control+End');
   await page.keyboard.type(text);
 }
 
-async function shows(page, text, seconds = 30) {
+async function shows(page: Page, text: string, seconds = 30) {
   const what = `"${text}" on ${page.url()}`;
   await until(what, seconds, async () => (await editor(page).innerText({ timeout: 1000 })).trim() === text);
 }
 
 // Opens the workspace again and again until the document has this text. Answers how long since `from`,
 // or since now.
-async function reopen(page, workspace, text, from = Date.now()) {
+async function reopen(page: Page, workspace: string, text: string, from = Date.now()) {
   await until(`the document "${text}"`, 90, async () => {
     await page.goto(`http://os.localhost${workspace}`, { timeout: 5000 });
     return shows(page, text, 5).then(() => true);
@@ -176,30 +189,52 @@ async function reopen(page, workspace, text, from = Date.now()) {
   return `${((Date.now() - from) / 1000).toFixed(1)} s`;
 }
 
-// Has an agent run code, as the model below tells it to.
-async function runAgent(node, token) {
+// The parts of the app's API that are used here.
+interface PublicApi {
+  authenticate(token: string): Api;
+}
+interface Api {
+  addModel(profile: object, config: object): void;
+  newWorkspace(): Workspace;
+}
+interface Workspace {
+  newChat(message: string, model: string, mode: string): number;
+}
+
+// An answer of OpenAI's API, as a stream.
+function completion(delta: object, finish_reason: string) {
+  const base = { id: 'fake', object: 'chat.completion.chunk', created: 0, model: 'fake' };
+  const chunks = [
+    { ...base, choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: null }] },
+    { ...base, choices: [{ index: 0, delta: {}, finish_reason }] },
+  ];
+  return [...chunks.map((chunk) => JSON.stringify(chunk)), '[DONE]'].map((data) => `data: ${data}\n\n`).join('');
+}
+
+// Has an agent run code, as the model here tells it to, and answers what the code printed.
+async function runAgent(node: Node, token: string) {
   const code = 'export default async function () { console.log(`6 times 7 is ${6 * 7}`); }';
-  const model = scriptedChatCompletions([
-    { toolCall: { id: 'run', name: 'executeCode', arguments: { code } } },
-    { text: 'Done.' },
-  ]);
-  const server = createServer(async (request, response) => {
-    const url = new URL(request.url, 'http://127.0.0.1:11434');
-    const { method } = request;
-    const answer = await model.handler(url, method, {}, new Request(url, { method, body: request, duplex: 'half' }));
-    response.writeHead(answer.status, Object.fromEntries(answer.headers));
-    response.end(await answer.text());
+  const call = { index: 0, id: 'run', type: 'function', function: { name: 'executeCode', arguments: json({ code }) } };
+  let printed: string | undefined;
+  const model = createServer(async (request, response) => {
+    const { messages } = (await new Response(Readable.toWeb(request) as ReadableStream).json()) as {
+      messages: { role: string; content: unknown }[];
+    };
+    const result = messages.find(({ role }) => role === 'tool');
+    if (result) printed = json(result.content);
+    // Requests for a title have one message, and the agent's more.
+    const run = messages.length > 1 && !result;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(run ? completion({ tool_calls: [call] }, 'tool_calls') : completion({ content: 'Done' }, 'stop'));
   }).listen(11434, '127.0.0.1');
 
-  const api = await connect(new URL(`http://${node.http}`)).authenticate(token);
-  const apiUrl = 'http://127.0.0.1:11434';
-  await api.addModel({ type: 'agent', id: 'fake', name: 'Fake' }, { provider: 'ollama', model: 'fake', apiUrl, apiToken: '' });
-  const workspace = await api.newWorkspace();
-  await waitForIdleChat(workspace, await workspace.newChat('What is 6 times 7?', 'fake', 'auto'));
-  server.close();
-  // The second request has what the code printed.
-  assert.equal(model.requests.length, 2);
-  assert.match(JSON.stringify(model.requests[1]), /6 times 7 is 42/);
+  const api = newWebSocketRpcSession<PublicApi>(`ws://${node.http}/api`).authenticate(token);
+  const config = { provider: 'ollama', model: 'fake', apiUrl: 'http://127.0.0.1:11434', apiToken: '' };
+  await api.addModel({ type: 'agent', id: 'fake', name: 'Fake' }, config);
+  await api.newWorkspace().newChat('What is 6 times 7?', 'fake', 'auto');
+  await until("the agent's code", 30, async () => printed);
+  model.close();
+  return printed!;
 }
 
 const a = new Node('a', 1);
@@ -219,7 +254,8 @@ async function test() {
   await type(onA, text);
   await shows(onA, text);
   // The app keeps the ids of workspaces, by the names that their addresses have.
-  const [object] = Object.values(JSON.parse(await onA.evaluate("localStorage['workshop-app:workspace-url-ids']")));
+  const ids = await onA.evaluate<string>("localStorage['workshop-app:workspace-url-ids']");
+  const [object] = Object.values<string>(JSON.parse(ids));
   // For new browsers that are already signed in.
   const session = await onA.context().storageState();
   let from = Date.now();
@@ -273,12 +309,18 @@ async function test() {
   assert.notDeepEqual(throughSeal, []);
   console.log('ok: the text is not in the store, but it is there through seal');
 
-  await runAgent(b, await onB.evaluate("localStorage['authToken']"));
+  const token = await onB.evaluate<string>("localStorage['authToken']");
+  assert.match(await runAgent(b, token), /6 times 7 is 42/);
   console.log('ok: an agent ran code');
 }
 
 try {
-  await test();
+  await Promise.race([
+    test(),
+    sleep(300_000).then(() => {
+      throw new Error('the test took more than 5 minutes');
+    }),
+  ]);
   process.exit();
 } catch (error) {
   for (const log of readdirSync(dir).filter((name) => name.endsWith('.log'))) {
