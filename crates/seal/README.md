@@ -4,11 +4,18 @@ An S3 proxy that encrypts object contents. It is stateless, listens on loopback,
 it verifies the client's signature, transforms the body, and signs the request to the store. Clients use
 the store's own credentials, so pointing one at seal changes only its endpoint.
 
-[`src/object.rs`](src/object.rs) and [`src/object/block.rs`](src/object/block.rs) specify the format
-of objects. [`s3s`](https://github.com/s3s-project/s3s) verifies signatures and parses requests, and
-the AWS SDK sends the store's. [`src/service.rs`](src/service.rs) sets both up,
-[`src/access.rs`](src/access.rs) says which requests are accepted, and [`src/proxy.rs`](src/proxy.rs)
-has the operations.
+Where to look in [`src`](src):
+
+- **The core guarantee**: the bucket can't read objects' contents, and altering them is detected, within
+  [limits](#what-it-protects). [`object/block.rs`](src/object/block.rs) encrypts and authenticates each block
+  for one place in one object, and [`object.rs`](src/object.rs) says which block belongs where. They also
+  specify the format.
+- **Applying it**: [`proxy.rs`](src/proxy.rs) has the S3 operations. The guarantee needs it to pass every
+  object's contents through those two.
+- **Which requests are accepted**: [`access.rs`](src/access.rs) lists them, and
+  [`s3s`](https://github.com/s3s-project/s3s) verifies their signatures and parses them.
+- **The rest**: [`service.rs`](src/service.rs) sets up `s3s` and the AWS SDK, which sends the store's
+  requests, and [`main.rs`](src/main.rs) reads the settings.
 
 ## Running it
 
