@@ -13,7 +13,6 @@
     }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
-      arm = pkgs.pkgsCross.aarch64-multiplatform;
       packages = self.packages.x86_64-linux;
       s3Test =
         name:
@@ -30,9 +29,6 @@
       packages.x86_64-linux = {
         seal = pkgs.callPackage ./nix/seal/package.nix { };
         seal-image = pkgs.callPackage ./nix/seal/image.nix { inherit (packages) seal; };
-        seal-image-arm64 = arm.callPackage ./nix/seal/image.nix {
-          seal = arm.callPackage ./nix/seal/package.nix { };
-        };
         workerd = pkgs.callPackage ./nix/workerd/package.nix { };
         cloudflare-os-release = pkgs.callPackage ./examples/cloudflare-os/release.nix {
           src = cloudflare-os;
@@ -48,6 +44,13 @@
           text = builtins.readFile ./nix/workerd/update.sh;
         };
       };
+
+      # For the published image.
+      packages.aarch64-linux.seal-image =
+        let
+          arm = nixpkgs.legacyPackages.aarch64-linux;
+        in
+        arm.callPackage ./nix/seal/image.nix { seal = arm.callPackage ./nix/seal/package.nix { }; };
 
       # Cloudflare OS as an app, for the address where you will open it.
       lib.cloudflareOs =
