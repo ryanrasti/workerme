@@ -1,4 +1,5 @@
 import os
+import time
 
 SETTINGS = {
     "DOMAIN": "example.com",
@@ -9,7 +10,7 @@ SETTINGS = {
     "SEAL_KEY_0": "07" * 32,
     "WORKERD_CLUSTER_KEY": "08" * 32,
 }
-SERVICES = ["workerme-caddy-1", "workerme-seal-1", "workerme-workerd-1"]
+SERVICES = ["workerme-caddy-1", "workerme-cloudflare-ddns-1", "workerme-seal-1", "workerme-workerd-1"]
 
 
 def alice(machine, command):
@@ -45,12 +46,10 @@ def deploy(*machines, fails=False):
     return output
 
 
-def point_domain(*addresses):
-    """What the README says to do by hand: an A record for each machine."""
-    for record in cloudflare("GET", "zones/zone/dns_records?type=A"):
-        cloudflare("DELETE", f"zones/zone/dns_records/{record['id']}")
-    for address in addresses:
-        cloudflare("POST", "zones/zone/dns_records", {"type": "A", "name": "example.com", "content": address})
+def wait_for_records(*addresses):
+    """Waits until the app's name has just these addresses."""
+    while sorted(r["content"] for r in cloudflare("GET", f"zones/zone/dns_records?type=A&name={HOST}")) != sorted(addresses):
+        time.sleep(0.1)
 
 
 def listening(machine):
@@ -103,7 +102,6 @@ def first():
 
     with subtest("one machine"):
         configure(one, private_ip)
-        point_domain("100.64.0.1")
         alice(one, f"cp -r --no-preserve=mode {EXAMPLES}/hello app && docker compose up -d")
         assert visits(one, LOCAL) == 1
         assert running(one) == SERVICES
@@ -141,12 +139,15 @@ def second():
         assert two.succeed("docker ps -q --no-trunc -f name=workerd") == workerd
 
     with subtest("the domain has an address for each machine, and works while one is away"):
-        point_domain("100.64.0.1", "100.64.0.2")
+        wait_for_records("100.64.0.1", "100.64.0.2")
         one.succeed("docker stop workerme-caddy-1")
         for _ in range(4):
             visits(two, https(), "Hello again!")
         one.succeed("docker start workerme-caddy-1")
-        point_domain("100.64.0.1")
+
+    with subtest("a machine takes away only its own record"):
+        alice(two, "echo IP4_PROVIDER=static.empty >> .env && docker compose up -d")
+        wait_for_records("100.64.0.1")
 
 
 def update():
@@ -201,10 +202,10 @@ def variants():
         assert f"{lan_address(one)}:7000" in listening(one), listening(one)
 
     with subtest("the public variant"):
-        configure(one, "HTTPS_IP=0.0.0.0", "COMPOSE_PROFILES=public")
+        configure(one, "HTTPS_IP=0.0.0.0", "IP4_PROVIDER=cloudflare.trace")
         edit("s/Hello!/Hello again!/")
         deploy(one)
-        assert running(one) == sorted([*SERVICES, "workerme-cloudflare-ddns-1"])
+        assert running(one) == SERVICES
         wait(store, f"host example.com | grep -F {lan_address(one)}")
         visits(store, https(), "Hello again!")
         assert reached(store, [lan_address(one)], 80, 443, 2019, 7000, 8080, 9000) == [[443]]
@@ -234,6 +235,37 @@ def reboot():
         assert visits(one, LOCAL) == count + 2
         assert visits(one, at("100.64.0.2")) == count + 3
         check_store()
+
+
+def mixed():
+    """A machine with this, and one with NixOS, where the app's name is one in the domain."""
+    global HOST
+    HOST = "app.example.com"
+    start(one, nixos)
+    join_tailnet(one, nixos)
+    configure(one, DOMAIN=HOST)
+    edit("")
+    deploy(one)
+    nixos.succeed(f"cat > /etc/workerme.env <<'END'\n{one.succeed('cat /home/alice/workerme/.env')}\nEND")
+    nixos.succeed("systemctl restart --no-block seal workerd cloudflare-ddns acme-order-renew-example.com")
+    with subtest("one Durable Object, from both"):
+        count = visits(one, LOCAL)
+        assert visits(nixos, LOCAL) == count + 1
+        assert visits(nixos, at("100.64.0.1")) == count + 2
+        assert visits(one, at("100.64.0.2")) == count + 3
+
+    with subtest("the app's name has both addresses, and works while either is away"):
+        wait_for_records("100.64.0.1", "100.64.0.2")
+        for machine, stop, go in (
+            (nixos, "systemctl stop caddy workerd", "systemctl start caddy workerd"),
+            (one, "docker stop workerme-caddy-1 workerme-workerd-1", "docker start workerme-workerd-1 workerme-caddy-1"),
+        ):
+            count = visits(one, LOCAL)
+            machine.succeed(stop)
+            for visit in range(1, 5):
+                assert visits(one, https()) == count + visit
+            machine.succeed(go)
+            visits(machine, LOCAL)
 
 
 globals()[os.environ["scenario"]]()

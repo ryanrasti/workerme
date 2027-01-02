@@ -93,6 +93,7 @@
         };
         example-compose = pkgs.callPackage ./nix/example-tests/compose.nix {
           inherit (packages) seal-image;
+          inherit (self) nixosModules;
         };
         example-nixos = pkgs.callPackage ./nix/example-tests/nixos.nix {
           inherit (self) nixosModules;

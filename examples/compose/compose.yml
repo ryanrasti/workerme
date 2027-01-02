@@ -43,9 +43,9 @@ services:
     stop_grace_period: 30s # It hands its Durable Objects to the other machines.
     restart: unless-stopped
 
-  # HTTPS for your domain. Give it an A record, "DNS only", with each machine's Tailscale address. Its name
-  # becomes public, in the logs of certificates. The certificate takes no connections from outside: Caddy
-  # proves through Cloudflare's DNS that the domain is yours, for which it needs a plugin.
+  # HTTPS for your domain. Its name becomes public, in the logs of certificates. The certificate takes no
+  # connections from outside: Caddy proves through Cloudflare's DNS that the domain is yours, for which it
+  # needs a plugin.
   caddy:
     build:
       dockerfile_inline: |
@@ -62,15 +62,19 @@ services:
     volumes: ["caddy:/data"]
     restart: unless-stopped
 
-  # Only when public: keeps the domain pointed at this machine's public address.
+  # Keeps an A record of the domain at this machine's private address, or at its public one. The record has
+  # PRIVATE_IP as its comment: each machine changes only its own, beside those of the others.
   cloudflare-ddns:
     image: favonia/cloudflare-ddns:1
-    profiles: [public]
+    profiles: [ddns]
     environment:
       CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_DNS_API_TOKEN}
       DOMAINS: ${DOMAIN}
       PROXIED: "false" # Or Cloudflare would decrypt the traffic.
+      IP4_PROVIDER: ${IP4_PROVIDER:-static:${PRIVATE_IP}}
       IP6_PROVIDER: none
+      RECORD_COMMENT: ${PRIVATE_IP}
+      MANAGED_RECORDS_COMMENT_REGEX: ^${PRIVATE_IP}$$
     restart: unless-stopped
 
 configs:

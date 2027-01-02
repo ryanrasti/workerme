@@ -1,4 +1,4 @@
-# examples/compose on two machines of a tailnet, deployed to from the store.
+# examples/compose on two machines of a tailnet, deployed to from the store, or on one beside one with NixOS.
 {
   lib,
   dockerTools,
@@ -9,6 +9,7 @@
   callPackage,
   cloudflare-ddns,
   seal-image,
+  nixosModules,
 }:
 
 let
@@ -138,6 +139,7 @@ callPackage ./scenarios.nix { }
     "broken"
     "variants"
     "reboot"
+    "mixed"
   ]
   {
     name = "example-compose";
@@ -145,6 +147,15 @@ callPackage ./scenarios.nix { }
       store = ./store.nix;
       one = machine;
       two = machine;
+      nixos = {
+        imports = [
+          ./machine.nix
+          nixosModules.default
+          ../../examples/nixos/configuration.nix
+        ];
+        services.workerme.app = lib.mkForce ../../examples/hello;
+        systemd.services."acme-order-renew-example.com".environment.CLOUDFLARE_POLLING_INTERVAL = "1";
+      };
     };
     testScript = ''
       EXAMPLES = "${../../examples}"
