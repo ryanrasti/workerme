@@ -4,17 +4,20 @@ An S3 proxy that encrypts object contents. It is stateless, listens on loopback,
 it verifies the client's signature, transforms the body, and signs the request to the store. Clients use
 the store's own credentials, so pointing one at seal changes only its endpoint.
 
-[`src/object.rs`](src/object.rs) and [`src/object/block.rs`](src/object/block.rs) specify the format
-of objects. A request goes through these, in order:
+Where to look in [`src`](src):
 
-- [`src/request.rs`](src/request.rs) parses its URL, in one spelling only;
-- [`src/signature.rs`](src/signature.rs) checks its signature, with the AWS SDK's `aws-sigv4`, and its body's hash;
-- [`src/access.rs`](src/access.rs) says which operations, parameters and headers are accepted;
-- [`src/proxy.rs`](src/proxy.rs) has the operations, which encrypt and decrypt;
-- [`src/store.rs`](src/store.rs) signs and sends the store's requests, with `hyper` and `rustls`.
-
-[`src/service.rs`](src/service.rs) ties them together, and [`src/xml.rs`](src/xml.rs) changes XML, with
-`quick-xml`.
+- **The core guarantee**: the bucket can't read objects' contents, and altering them is detected, within
+  [limits](#what-it-protects). [`object/block.rs`](src/object/block.rs) encrypts and authenticates each block
+  for one place in one object, and [`object.rs`](src/object.rs) says which block belongs where. They also
+  specify the format.
+- **Applying it**: [`proxy.rs`](src/proxy.rs) has the S3 operations. The guarantee needs it to pass every
+  object's contents through those two.
+- **Which requests are accepted**: [`request.rs`](src/request.rs) parses the URL, in one spelling only,
+  [`signature.rs`](src/signature.rs) checks the signature, with the AWS SDK's `aws-sigv4`, and the body's hash,
+  and [`access.rs`](src/access.rs) lists the operations, parameters and headers.
+- **The rest**: [`store.rs`](src/store.rs) signs and sends the store's requests, with `hyper` and `rustls`,
+  [`xml.rs`](src/xml.rs) changes XML, with `quick-xml`, [`error.rs`](src/error.rs) has seal's own errors,
+  [`service.rs`](src/service.rs) ties them together, and [`main.rs`](src/main.rs) reads the settings.
 
 ## Running it
 

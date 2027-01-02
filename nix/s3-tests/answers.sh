@@ -33,6 +33,8 @@ expect "200 $date" --upload-file body "$url/bucket/200"
 expect "204 $date" --request DELETE "$url/bucket/204"
 expect "404 $date" "$url/bucket/404"
 expect "304 $date" --header 'If-None-Match: "e"' "$url/bucket/304"
+s3 --dump-header headers --header 'If-None-Match: "e"' "$url/bucket/304" > /dev/null
+grep -qi '^etag: "e"' headers || fail "a 304 without the ETag"
 expect "404 $date" --head "$url/bucket/404"
 expect "503 $date" --upload-file body "$url/bucket/503"
 expect "500 $date" --upload-file body "$url/bucket/500"
