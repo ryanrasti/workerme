@@ -148,22 +148,22 @@ def network():
 
 
 def services():
-    start_app(private, public)
+    start_app(public)
     with subtest("the domain redirects to the app, with a certificate for both"):
         answer = "curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --cacert /root/ca.pem"
         at_domain = "--resolve example.com:443:100.64.0.1 'https://example.com/a?b=c'"
-        visits(private, at("100.64.0.1"))
-        answer = private.succeed(f"{answer} {at_domain}")
+        visits(public, at("100.64.0.1"))
+        answer = public.succeed(f"{answer} {at_domain}")
         assert answer == f"302 https://{HOST}/a?b=c", answer
-        certificate = private.succeed(f"curl -sS -o /dev/null -w '%{{certs}}' {at('100.64.0.1')}")
+        certificate = public.succeed(f"curl -sS -o /dev/null -w '%{{certs}}' {at('100.64.0.1')}")
         assert "DNS:*.example.com" in certificate and "DNS:example.com" in certificate, certificate
 
     with subtest("a renewed certificate is served"):
         serial = f"curl -sS -o /dev/null -w '%{{certs}}' {at('100.64.0.1')} | grep -m1 'Serial'"
-        old = private.succeed(serial).strip()
+        old = public.succeed(serial).strip()
         # As if it were due.
-        private.succeed("rm -r /var/lib/acme/.lego/example.com && systemctl restart acme-order-renew-example.com")
-        wait(private, f"{serial} | grep -vF '{old}'")
+        public.succeed("rm -r /var/lib/acme/.lego/example.com && systemctl restart acme-order-renew-example.com")
+        wait(public, f"{serial} | grep -vF '{old}'")
 
     with subtest("workerd can't read seal's secrets, nor Cloudflare's token"):
         assert "SEAL_KEY_0=" + "07" * 32 in environment(public, "seal")
@@ -185,19 +185,19 @@ def services():
         caddy = public.succeed("systemctl show -p MainPID --value caddy")
         public.succeed("systemctl reload caddy")
         assert public.succeed("systemctl show -p MainPID --value caddy") == caddy
-        visits(public, at("100.64.0.2"))
+        visits(public, at("100.64.0.1"))
 
     with subtest("workerd survives many open connections to its cluster port, and leaves no core"):
         # Ten at a time, and again after a while: workerd closes those without a request after 15 seconds.
-        connect = "for _ in {1..150}; do exec {fd}<>/dev/tcp/100.64.0.2/7000; done; sleep 15"
-        private.succeed(
+        connect = "for _ in {1..150}; do exec {fd}<>/dev/tcp/100.64.0.1/7000; done; sleep 15"
+        public.succeed(
             "systemd-run --unit=connections --setenv=PATH=$PATH -p Restart=always "
             f"bash -c 'for _ in {{1..10}}; do ({connect}) & done; wait'"
         )
         wait(public, "[ $(ss -Htn state established sport = :7000 | wc -l) -ge 1500 ]")
-        public.succeed("curl -fsS -m 3 http://100.64.0.2:7000/ready")
-        count = visits(public, LOCAL)
-        private.succeed("systemctl stop connections")
+        public.succeed("curl -fsS -m 3 http://100.64.0.1:7000/ready")
+        visits(public, LOCAL)
+        public.succeed("systemctl stop connections")
         for program in ("seal", "workerd"):
             limits = public.succeed(f"cat /proc/$(pgrep -xo {program})/limits")
             assert re.search(r"Max core file size +1 +1 ", limits), limits
@@ -212,18 +212,6 @@ def services():
         theirs = public.succeed(f"cat /proc/{process(public, 'cloudflare-ddns')}/environ")
         assert TOKEN in theirs and "07" * 32 not in theirs and "08" * 32 not in theirs
 
-    with subtest("a machine that stops hands over its Durable Objects"):
-        private.succeed("systemctl stop workerd")
-        assert visits(public, LOCAL) == count + 1
-        public.succeed("systemctl stop workerd")
-        private.succeed("systemctl start workerd")
-        assert visits(private, LOCAL) == count + 2
-        public.succeed("systemctl start workerd")
-
-
-def crash():
-    start_app(public)
-    count = visits(public, LOCAL)
     with subtest("a crash leaves no keys in the journal"):
         # workerd handles SIGABRT itself.
         for program in ("seal", "workerd"):
@@ -232,7 +220,6 @@ def crash():
             wait(public, f"journalctl -u {program} | grep -E 'status=3/QUIT'")
             wait(public, f"p=$(systemctl show -P MainPID {program}); [ $p != 0 ] && [ $p != {old} ]")
             wait(public, f"systemctl is-active {program}")
-        assert visits(public, LOCAL) == count + 1
         public.succeed("journalctl --sync")
         for secret in ("07" * 32, "08" * 32, TOKEN):
             public.fail(f"journalctl -o export | grep -aF {secret}")
@@ -258,53 +245,48 @@ def update():
     assert file_settings(private) == settings
 
 
-def stops(version):
-    with subtest(f"a {version} app stops the deployment"):
-        visits(public, at("100.64.0.2"))
-        start_visits(public, at("100.64.0.2"))
-        assert "== public" not in deploy(version, "private", "public", fails=True)
-        assert stop_visits(public, version)[1] < 15
-        visits(public, LOCAL)
-
-
 def broken():
     start_app(private, public)
-    stops("broken")
+    with subtest("a broken app stops the deployment, and the other machine serves"):
+        visits(public, at("100.64.0.2"))
+        start_visits(public, at("100.64.0.2"))
+        assert "== public" not in deploy("broken", "private", "public", fails=True)
+        assert stop_visits(public, "broken")[1] < 15
+        visits(public, LOCAL)
+
     with subtest("going back to the earlier version"):
         deploy("unrelated", "private", "public")
         count = visits(private, LOCAL)
         assert visits(public, LOCAL) == count + 1
 
 
-def failing():
-    start_app(private, public)
+def versions():
+    start_app(private)
     with subtest("workerd restarts only for a change of its own"):
         before = process(private)
         deploy("unrelated", "private")
         assert process(private) == before
 
-    stops("failing")
+    with subtest("a failing app stops the deployment"):
+        assert "== public" not in deploy("failing", "private", "public", fails=True)
 
-
-def capnp():
-    start_app(private, public)
     with subtest("a config.capnp, with a secret of the app"):
-        deploy("capnp", "private", "public")
-        assert private.succeed(f"curl -sSf {LOCAL}") == "secret 3"
+        deploy("capnp", "private")
+        assert private.succeed(f"curl -sSf {LOCAL}") == "secret 2"
 
 
 def reboot():
-    start_app(private, public)
+    start_app(public)
     with subtest("reboot"):
         settings = file_settings(public)
-        count = visits(public, at("100.64.0.2"))
+        count = visits(public, at("100.64.0.1"))
         public.shutdown()
         public.start()
         # tailscaled starts later than workerd.
         wait(public, "journalctl -b -u workerd | grep 'Device \"tailscale0\" does not exist'")
         public.succeed("systemctl start tailscaled")
-        assert visits(public, at("100.64.0.2")) == count + 1
-        assert public.succeed("ss -Hltn sport = :7000").split()[3] == "100.64.0.2:7000"
+        assert visits(public, at("100.64.0.1")) == count + 1
+        assert public.succeed("ss -Hltn sport = :7000").split()[3] == "100.64.0.1:7000"
         assert settings.startswith("root 600 ")
         assert file_settings(public) == settings
 

@@ -80,11 +80,9 @@ callPackage ./scenarios.nix { }
   [
     "network"
     "services"
-    "crash"
     "update"
     "broken"
-    "failing"
-    "capnp"
+    "versions"
     "reboot"
   ]
   {
