@@ -26,7 +26,6 @@ let
   service = service: { wantedBy = [ "multi-user.target" ]; } // service;
 in
 {
-  imports = [ ./vm.nix ];
   networking.firewall.enable = false;
   systemd.services.store = service {
     environment = {

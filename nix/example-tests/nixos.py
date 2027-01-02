@@ -2,20 +2,19 @@ import os
 import time
 
 HOST = "app.example.com"
-TOKEN = "cloudflare-token-0123456789abcdef0123456"
 
 
-def deploy(version, *machines, fails=False):
-    """Deploys that version to the machines, as a user at a terminal."""
+def deploy(version, *machines, expected=0):
+    """Deploys that version to the machines, as a user at a terminal, which ends with the expected status."""
     store.succeed(f"rm -rf /root/flake && cp -rL /etc/flakes/{version} /root/flake")
     script = (
-        f"set timeout 600; spawn bash {EXAMPLES}/nixos/deploy.sh {' '.join(machines)}; "
+        f"set timeout 300; spawn bash {EXAMPLES}/nixos/deploy.sh {' '.join(machines)}; "
         'expect -re {password[^\\n]*: ?$} { send "alice\\r"; exp_continue } timeout { exit 99 } eof; '
         "exit [lindex [wait] 3]"
     )
     status, output = store.execute(f"cd /root/flake && expect -c '{script}' 2>&1")
     print(output)
-    assert status == 1 or status == 4 if fails else status == 0, status
+    assert status == expected, status
     return output
 
 
@@ -40,30 +39,42 @@ def update_records(machine, *addresses):
         time.sleep(0.1)
 
 
-# What a user fills in, besides placeholders that the test's network makes real (store.nix).
-SETTINGS = {
-    "AWS_ENDPOINT_URL": "http://store:7070",
-    "AWS_ACCESS_KEY_ID": "id",
-    "AWS_SECRET_ACCESS_KEY": "secret",
-    "SEAL_KEY_0": "07" * 32,
-    "SEAL_KEY_1": "09" * 32,
-    "WORKERD_CLUSTER_KEY": "08" * 32,
-    "CLOUDFLARE_DNS_API_TOKEN": TOKEN,
-    # Not in the example.
-    "AWS_ENDPOINT_URL_S3": "http://store:7070",  # workerd reads it before the other one.
-    "GREETING": "secret",
-}
+# What a user fills in, besides placeholders that the test's network makes real (store.nix). The last three
+# aren't in the example: workerd reads the first of them before AWS_ENDPOINT_URL, and nothing reads the next.
+SETTINGS = f"""
+AWS_ENDPOINT_URL=http://store:7070
+AWS_ACCESS_KEY_ID=id
+AWS_SECRET_ACCESS_KEY=secret
+SEAL_KEY_0={"07" * 32}
+SEAL_KEY_1={"09" * 32}
+WORKERD_CLUSTER_KEY={"08" * 32}
+CLOUDFLARE_DNS_API_TOKEN={TOKEN}
+AWS_ENDPOINT_URL_S3=http://store:7070
+PRIVATE_IP=100.64.0.9
+GREETING=secret
+"""
+written = {}
+
+
+def file_settings(machine):
+    return machine.succeed("stat -c '%U %a %Y' /etc/workerme.env; sha256sum /etc/workerme.env")
 
 
 def write_settings(machine):
-    machine.succeed(f"install -m 600 {EXAMPLES}/.env.example /etc/workerme.env")
-    more = {}
-    if machine is public:
-        more["PRIVATE_IP"] = "100.64.0.9"  # Nothing reads it.
-    for name, value in {**SETTINGS, **more}.items():
-        machine.succeed(f"sed -i '/^{name}=/d' /etc/workerme.env && echo '{name}={value}' >> /etc/workerme.env")
+    # Of two lines for a name, the last counts.
+    machine.succeed(f"umask 077; cat {EXAMPLES}/.env.example - > /etc/workerme.env <<'END'\n{SETTINGS}END")
+    written[machine] = file_settings(machine)
     # A user has the file before the services: these two try only once.
     machine.succeed("systemctl start --no-block acme-order-renew-example.com cloudflare-ddns")
+
+
+def check_journal(*machines):
+    """No keys in it, also of a program that crashed."""
+    for machine in machines:
+        wait(machine, "! systemctl list-units --no-legend --state=activating,active 'systemd-coredump@*' | grep .")
+        machine.succeed("journalctl --sync")
+        for secret in ("07" * 32, "08" * 32, "09" * 32, TOKEN):
+            machine.fail(f"journalctl -o export | grep -aF {secret}")
 
 
 def start(*machines):
@@ -88,10 +99,6 @@ def start_app(*machines):
         machine.succeed("systemctl start --no-block seal workerd")  # Rather than at their next try.
     for machine in machines:
         visits(machine, LOCAL)
-
-
-def file_settings(machine):
-    return machine.succeed("stat -c '%U %a %Y' /etc/workerme.env; sha256sum /etc/workerme.env")
 
 
 def network():
@@ -146,6 +153,11 @@ def network():
         assert reached(public, ["100.64.0.1"], *ports) == [[443, 7000]]
         public.succeed("curl -sS -m 3 http://100.64.0.1:7000/ready")
 
+    with subtest("with Tailscale's own firewall too, which lets all of the tailnet in"):
+        private.succeed("tailscale set --netfilter-mode=on")
+        assert reached(public, ["100.64.0.1"], *ports) == [[80, 443, 7000]]
+    check_journal(private, public)
+
 
 def services():
     start_app(public)
@@ -182,9 +194,9 @@ def services():
         assert "Permission denied" in public.fail(f"setpriv --reuid={user} --clear-groups ls /run/caddy 2>&1")
         public.fail(f"setpriv --reuid={user} --clear-groups {query}")
         assert HOST in public.succeed(f"setpriv --reuid=caddy --clear-groups {query}")
-        caddy = public.succeed("systemctl show -p MainPID --value caddy")
+        caddy = process(public, "caddy")
         public.succeed("systemctl reload caddy")
-        assert public.succeed("systemctl show -p MainPID --value caddy") == caddy
+        assert process(public, "caddy") == caddy
         visits(public, at("100.64.0.1"))
 
     with subtest("workerd survives many open connections to its cluster port, and leaves no core"):
@@ -215,19 +227,16 @@ def services():
     with subtest("a crash leaves no keys in the journal"):
         # workerd handles SIGABRT itself.
         for program in ("seal", "workerd"):
-            old = public.succeed(f"systemctl show -P MainPID {program}").strip()
+            old = process(public, program)
             public.succeed(f"kill -QUIT {old}")
             wait(public, f"journalctl -u {program} | grep -E 'status=3/QUIT'")
             wait(public, f"p=$(systemctl show -P MainPID {program}); [ $p != 0 ] && [ $p != {old} ]")
             wait(public, f"systemctl is-active {program}")
-        public.succeed("journalctl --sync")
-        for secret in ("07" * 32, "08" * 32, TOKEN):
-            public.fail(f"journalctl -o export | grep -aF {secret}")
+        check_journal(public)
 
 
 def update():
     start_app(private, public)
-    settings = file_settings(private)
     with subtest("an update while the app is in use"):
         visits(private, at("100.64.0.1"))
         visits(public, at("100.64.0.2"))
@@ -242,7 +251,8 @@ def update():
             assert gap < 15
         after = visits(public, LOCAL, "Hello again!")
         assert after > count + answered, f"lost visits: {count} + {answered} > {after}"
-    assert file_settings(private) == settings
+    assert file_settings(private) == written[private]
+    check_journal(private, public)
 
 
 def broken():
@@ -250,7 +260,7 @@ def broken():
     with subtest("a broken app stops the deployment, and the other machine serves"):
         visits(public, at("100.64.0.2"))
         start_visits(public, at("100.64.0.2"))
-        assert "== public" not in deploy("broken", "private", "public", fails=True)
+        assert "== public" not in deploy("broken", "private", "public", expected=4)
         assert stop_visits(public, "broken")[1] < 15
         visits(public, LOCAL)
 
@@ -268,7 +278,8 @@ def versions():
         assert process(private) == before
 
     with subtest("a failing app stops the deployment"):
-        assert "== public" not in deploy("failing", "private", "public", fails=True)
+        output = deploy("failing", "private", "public", expected=1)
+        assert "The app answers 500" in output and "== public" not in output
 
     with subtest("a config.capnp, with a secret of the app"):
         deploy("capnp", "private")
@@ -278,7 +289,6 @@ def versions():
 def reboot():
     start_app(public)
     with subtest("reboot"):
-        settings = file_settings(public)
         count = visits(public, at("100.64.0.1"))
         public.shutdown()
         public.start()
@@ -287,8 +297,8 @@ def reboot():
         public.succeed("systemctl start tailscaled")
         assert visits(public, at("100.64.0.1")) == count + 1
         assert public.succeed("ss -Hltn sport = :7000").split()[3] == "100.64.0.1:7000"
-        assert settings.startswith("root 600 ")
-        assert file_settings(public) == settings
+        assert file_settings(public) == written[public]
 
 
+# Each scenario is in the list in nixos.nix, or it never runs.
 globals()[os.environ["scenario"]]()

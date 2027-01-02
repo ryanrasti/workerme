@@ -12,7 +12,6 @@ let
   authorized.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
 in
 {
-  imports = [ ./vm.nix ];
   services.tailscale.enable = true;
   # The test starts it, so that the private address appears late after a boot.
   systemd.services.tailscaled.wantedBy = lib.mkForce [ ];
